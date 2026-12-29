@@ -1,0 +1,12 @@
+fastapi==0.170.3
+uvicorn[standard]==0.58.0
+pydantic[email]==2.14.4
+pydantic-settings==2.16.4
+SQLAlchemy==2.1.10
+Jinja2==3.1.6
+APScheduler==3.11.4
+httpx==0.29.0
+stripe==17.2.0
+resend==2.61.2
+psycopg[binary]==3.3.11  # only used when DATABASE_URL points at Postgres
+pytest==9.2.0
