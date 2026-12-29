@@ -10,7 +10,7 @@ from app.config import Settings
 from app.models import Event, Guest
 from app.passes import qr_png
 
-logger = logging.getLogger("stubsnipe.notifier")
+logger = logging.getLogger("latekey.notifier")
 
 QR_CID = "pass-qr"
 PAPERS = {"pink": "#FF7AB8", "yellow": "#F4F03A", "orange": "#FF9A3D", "blue": "#7CC8FF"}
@@ -27,10 +27,12 @@ class Notifier:
 
     def send_pass(self, event: Event, guest: Guest) -> None:
         """Before the reveal. Says where in town, never the address."""
-        place = {
-            "confirmed": f"You're on the list for {event.title}",
-            "waitlisted": f"You're on the waitlist for {event.title}",
-        }[guest.status]
+        if guest.status == "confirmed":
+            place = f"You're on the list for {event.title}"
+        elif event.approval:
+            place = f"You've asked to join {event.title}"
+        else:
+            place = f"You're on the waitlist for {event.title}"
         if guest.status == "confirmed":
             body = (
                 f"<p {P}>{escape(event.neighborhood)}. Doors {escape(event.starts)}.</p>"
@@ -38,18 +40,29 @@ class Notifier:
                 f"{_note(event)}{_button(self._pass_url(guest), 'See your pass')}"
             )
         else:
+            why = "The host picks who comes." if event.approval else "It's full right now."
             body = (
-                f"<p {P}>It's full right now. If the host gives you a place, we'll email your "
-                f"pass.</p>{_button(self._pass_url(guest), 'See where you stand')}"
+                f"<p {P}>{why} If they give you a place, we'll email your pass.</p>"
+                f"{_button(self._pass_url(guest), 'See where you stand')}"
             )
         key = f"pass/{guest.id}/{guest.pass_requested_at}"
         self._send(guest.email, place, self._flyer(event, place, body), key)
 
     def send_reveal(self, event: Event, guest: Guest) -> None:
-        subject = f"The address for {event.title}"
+        changed = event.changed_at is not None and guest.created_at < event.changed_at
+        subject = f"{'New details' if changed else 'The address'} for {event.title}"
         key = f"reveal/{guest.id}/{guest.pass_requested_at}"
         html = self.render_reveal(event, guest, f"cid:{QR_CID}")
         self._send(guest.email, subject, html, key, qr=qr_png(guest.qr_token))
+
+    def send_message(self, event: Event, guest: Guest) -> None:
+        body = (
+            f"<p {P}>{escape(event.message).replace(chr(10), '<br>')}</p>"
+            f"{_button(self._pass_url(guest), 'Open your pass')}"
+        )
+        subject = f"From the host of {event.title}"
+        key = f"message/{guest.id}/{guest.message_due_at}"
+        self._send(guest.email, subject, self._flyer(event, subject, body), key)
 
     def send_cancelled(self, event: Event, guest: Guest) -> None:
         subject = f"{event.title} is cancelled"
@@ -71,7 +84,10 @@ class Notifier:
 
     def render_reveal(self, event: Event, guest: Guest, qr_src: str) -> str:
         how = f"<p {P}>{escape(event.entry_instructions)}</p>" if event.entry_instructions else ""
+        changed = event.changed_at is not None and guest.created_at < event.changed_at
+        warning = f"<p {P}><b>Something changed. Use this, not the last email.</b></p>"
         body = (
+            f"{warning if changed else ''}"
             f'<p style="margin:0 0 14px;padding:14px 16px;background:#0B0B0F;color:#ffffff;'
             f'font-size:21px;line-height:1.35;font-weight:700">{escape(event.secret_address)}</p>'
             f"{how}<p {P}>Doors {escape(event.starts)}.</p>{_note(event)}"

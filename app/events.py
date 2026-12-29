@@ -1,5 +1,7 @@
 """The rules of an event: RSVPs, the address reveal, the door, and every guest email."""
 
+import csv
+import io
 import logging
 import re
 import secrets
@@ -22,12 +24,15 @@ from app.models import (
 from app.notifier import Notifier
 from app.passes import token_hash
 
-logger = logging.getLogger("stubsnipe.events")
+logger = logging.getLogger("latekey.events")
 
 # Resend remembers idempotency keys for 24 hours, so retrying for longer could double-send.
 RETRY_WINDOW = timedelta(hours=23)
 RESEND_COOLDOWN = timedelta(minutes=5)
+MESSAGE_COOLDOWN = timedelta(minutes=2)
+KEEP_GUESTS_FOR = timedelta(days=30)  # the privacy page promises this
 TOLD_TO_GUESTS = ("title", "neighborhood", "event_start_at", "reveal_at", "payment_note")
+TOLD_AFTER_REVEAL = (*TOLD_TO_GUESTS, "secret_address", "entry_instructions")
 
 
 class Events:
@@ -45,13 +50,36 @@ class Events:
         return self._db.create_event(account_id, slug, **form.columns())
 
     def edit(self, event: Event, form: EventForm) -> bool:
-        """Change an event that hasn't been revealed yet, and tell guests if their plans change."""
+        """Change an event until doors, and tell confirmed guests if their plans change.
+
+        Once the address is out, a new one goes to everybody who has the old one.
+        """
         fields = form.columns()
-        if not self._db.edit_event(event.id, **fields):
-            return False
-        if any(getattr(event, name) != fields[name] for name in TOLD_TO_GUESTS):
-            self._db.tell_guests_again(event.id)
-        return True
+        watched = TOLD_AFTER_REVEAL if event.is_revealed else TOLD_TO_GUESTS
+        changed = any(
+            getattr(event, name) != fields[name]
+            for name in watched
+            if not (event.is_revealed and name == "reveal_at")
+        )
+        return self._db.edit_event(event.id, revealed=event.is_revealed, notify=changed, **fields)
+
+    def door_link_key(self, event: Event) -> str | None:
+        """A new key for door staff. Making one stops the last one working."""
+        key = secrets.token_urlsafe(16)
+        return key if self._db.set_door_key(event.id, key) else None
+
+    def post_message(self, event: Event, message: str) -> bool:
+        return self._db.post_message(event.id, message, MESSAGE_COOLDOWN)
+
+    def guest_csv(self, event: Event) -> str:
+        out = io.StringIO()
+        rows = csv.writer(out)
+        rows.writerow(["Name", "Email", "Status", "Checked in (UTC)"])
+        for guest in self._db.guests_of(event.id):
+            row = [guest.name, guest.email, guest.status, guest.checked_in_at or ""]
+            # Guests choose their own names, and spreadsheets run cells that start like this.
+            rows.writerow(["'" + cell if cell[:1] in tuple("=+-@\t\r") else cell for cell in row])
+        return out.getvalue()
 
     def public_view(self, event: Event) -> PublicEvent:
         taken = self._db.headcount(event.id).confirmed
@@ -74,6 +102,7 @@ class Events:
         """Reveal what's due, close what's over, and send every email still owed."""
         summary = JobSummary(revealed=self._db.mark_revealed())
         self._db.complete_finished()
+        self._db.erase_old_guests(KEEP_GUESTS_FOR)
         self.send_due(summary)
         if summary != JobSummary():
             logger.info("Job finished: %s", summary)
@@ -87,8 +116,8 @@ class Events:
         live = events.c.status == "live"
         with self._sending:
             # The address, once it's time. This carries the pass too, so it replaces that email.
-            for event, guest in self._db.unsent(
-                "reveal_sent_at",
+            for event, guest in self._db.owed(
+                guests.c.reveal_sent_at.is_(None),
                 live,
                 events.c.reveal_at <= now,
                 guests.c.status == "confirmed",
@@ -96,16 +125,19 @@ class Events:
             ):
                 send = self._notifier.send_reveal
                 self._attempt(send, event, guest, summary, "reveal_sent_at", "pass_sent_at")
-            for event, guest in self._db.unsent(
-                "pass_sent_at",
+            for event, guest in self._db.owed(
+                guests.c.pass_sent_at.is_(None),
                 live,
                 requested > cutoff,
                 (events.c.reveal_at > now) | (guests.c.status == "waitlisted"),
                 guests.c.status.in_(("confirmed", "waitlisted")),
             ):
                 self._attempt(self._notifier.send_pass, event, guest, summary, "pass_sent_at")
-            for event, guest in self._db.unsent(
-                "cancel_sent_at",
+            for event, guest in self._db.owed(live, guests.c.message_due_at > cutoff):
+                if guest.is_in:
+                    self._attempt(self._notifier.send_message, event, guest, summary)
+            for event, guest in self._db.owed(
+                guests.c.cancel_sent_at.is_(None),
                 events.c.status == "cancelled",
                 events.c.cancelled_at > cutoff,
                 guests.c.status.in_(("confirmed", "waitlisted")),
@@ -118,7 +150,10 @@ class Events:
         """One failed email never stops the rest. It stays unsent and is tried again."""
         try:
             send(event, guest)
-            self._db.mark_sent(guest, *sent)
+            if sent:
+                self._db.mark_sent(guest, *sent)
+            else:
+                self._db.mark_message_sent(guest)
             summary.sent += 1
         except Exception:
             summary.failed += 1

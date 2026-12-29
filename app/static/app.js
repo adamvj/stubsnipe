@@ -21,17 +21,20 @@ const problems = {
   event_start_at: "Choose when doors open.",
   capacity: "Enter how many people can come, from 1 to 10,000.",
   secret_address: "Enter the street address. Guests won't see it until the reveal.",
+  message: "Write a message first.",
 };
 const say = (problem) => (problem instanceof TypeError ? "Couldn't connect. Check your signal and try again." : problem.message);
 
 /* --- forms --- */
 
-const onSubmit = (selector, handler) => {
-  const form = document.querySelector(selector);
+const onSubmit = (target, handler) => {
+  const form = typeof target === "string" ? document.querySelector(target) : target;
   form?.addEventListener("submit", async (event) => {
     event.preventDefault();
     const [error, button] = [form.querySelector(".error"), form.querySelector("button:not([type=button])")];
     error.textContent = "";
+    const note = form.querySelector(".note");
+    if (note) note.textContent = "";
     const bad = [...form.elements].find((field) => !field.checkValidity());
     if (bad) {
       error.textContent = problems[bad.name] ?? "Check this field.";
@@ -49,9 +52,12 @@ const onSubmit = (selector, handler) => {
   return form;
 };
 
-onSubmit("[data-email-form]", async (form, body) => {
-  form.querySelector(".note").textContent = (await send("/api/sign-in", { body })).message;
-});
+/* Forms that stay where they are and say what happened. */
+document.querySelectorAll("[data-post]").forEach((form) => onSubmit(form, async (_, body) => {
+  const result = await send(form.dataset.post, { body });
+  form.querySelector(".note").textContent = result.message;
+  form.reset();
+}));
 
 onSubmit("[data-rsvp]", async (form, body) => {
   const result = await send(`/api/public/events/${form.dataset.rsvp}/rsvp`, { body });
@@ -94,19 +100,56 @@ if (eventForm) {
 
 /* --- buttons --- */
 
+const onPhone = matchMedia("(pointer: coarse)").matches;
+const copy = async (button, text) => {
+  const before = button.textContent;
+  try {
+    await navigator.clipboard.writeText(text);
+    button.textContent = "Copied";
+  } catch {
+    button.textContent = text; // clipboard blocked, so show it to copy by hand
+    return;
+  }
+  setTimeout(() => { button.textContent = before; }, 1800);
+};
+
+/* Phones get their own share sheet. Computers get the link copied. */
+const share = async (button) => {
+  const { share: path, title } = button.dataset;
+  const url = new URL(path, location.origin).href;
+  if (!onPhone || !navigator.share) return copy(button, url);
+  try {
+    await navigator.share({ title, url });
+  } catch (problem) {
+    if (problem.name !== "AbortError") copy(button, url);
+  }
+};
+const shareImage = async (link) => {
+  const blob = await (await fetch(link.href)).blob();
+  const files = [new File([blob], link.download, { type: "image/png" })];
+  if (navigator.canShare?.({ files })) await navigator.share({ files });
+  else location.assign(link.href);
+};
+
+/* What a button did, shown after the page reloads with the new state. */
+const NOTE = "note";
+const noteLine = document.getElementById("action-note");
+if (noteLine) {
+  try {
+    noteLine.textContent = sessionStorage.getItem(NOTE) ?? "";
+    sessionStorage.removeItem(NOTE);
+  } catch {}
+}
+
 document.addEventListener("click", async (event) => {
-  const copy = event.target.closest("[data-copy]");
-  if (copy) {
-    const link = new URL(copy.dataset.copy, location.origin).href;
-    const before = copy.textContent;
-    try {
-      await navigator.clipboard.writeText(link);
-      copy.textContent = "Copied";
-    } catch {
-      copy.textContent = link; // clipboard blocked, so show it to copy by hand
-      return;
-    }
-    return setTimeout(() => { copy.textContent = before; }, 1800);
+  const copier = event.target.closest("[data-copy-text]");
+  if (copier) return copy(copier, copier.dataset.copyText);
+  const sharer = event.target.closest("[data-share]");
+  if (sharer) return share(sharer);
+  const picture = event.target.closest("[data-share-image]");
+  if (picture && onPhone && navigator.canShare) {
+    event.preventDefault();
+    return shareImage(picture).catch(() => {});
   }
 
   const button = event.target.closest("[data-send]");
@@ -121,11 +164,19 @@ document.addEventListener("click", async (event) => {
   try {
     const result = await send(url);
     if (result.redirect_url) return location.assign(result.redirect_url);
+    try { sessionStorage.setItem(NOTE, result.message ?? ""); } catch {}
     location.reload();
   } catch (problem) {
-    document.getElementById("action-error").textContent = say(problem);
+    const line = document.getElementById("action-error");
+    line.textContent = say(problem);
+    line.scrollIntoView({ block: "center" });
     button.disabled = false;
   }
+});
+
+document.querySelector("[data-filter]")?.addEventListener("input", ({ target }) => {
+  const words = target.value.trim().toLowerCase();
+  document.querySelectorAll("[data-name]").forEach((row) => { row.hidden = !row.dataset.name.includes(words); });
 });
 
 /* --- countdowns --- */

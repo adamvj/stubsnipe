@@ -4,10 +4,10 @@
 {% block header %}{% endblock %}
 
 {% block body %}
-<main class="door" data-door="{{ event.id }}">
+<main class="door" data-door="{{ event.id }}" data-api="{{ api }}">
   <header>
-    <a href="/events/{{ event.id }}">Back</a>
-    <p class="tally"><b data-inside>{{ door.checked_in }}</b><span> of <span data-expected>{{ door.confirmed }}</span> inside</span></p>
+    <div>{% if not staff %}<a href="/events/{{ event.id }}">Back</a>{% endif %}<h1>{{ event.title }}</h1></div>
+    <p class="tally"><b data-inside>{{ door.checked_in }}</b><span>of <span data-expected>{{ door.confirmed }}</span> inside</span></p>
     <p class="signal" data-signal role="status">Online</p>
   </header>
   {% if event.status != "live" %}
@@ -19,16 +19,18 @@
     <p class="error" role="alert" data-camera-error></p>
   </div>
 
-  {% if demo_passes %}
-  <div class="demo-passes">
-    <p>Demo: scan a pass without a second phone</p>
-    {% for guest in demo_passes %}<button class="plain" data-demo-pass="{{ guest.qr_token }}">{{ guest.name }}</button>{% endfor %}
+  <div class="by-name">
+    <label class="field">Phone dead? Find them by name<input type="search" data-search autocomplete="off" placeholder="Name"></label>
+    <p class="small" data-names-label></p>
+    <ul class="names" data-names></ul>
+    <ul class="conflicts" data-conflicts role="status"></ul>
+    {% if demo_passes %}
+    <div class="demo-passes">
+      <p>Demo: scan a pass without a second phone</p>
+      {% for guest in demo_passes %}<button class="plain" data-demo-pass="{{ guest.qr_token }}">{{ guest.name }}</button>{% endfor %}
+    </div>
+    {% endif %}
   </div>
-  {% endif %}
-
-  <label class="field">Phone dead? Find them by name<input type="search" data-search autocomplete="off" placeholder="Name"></label>
-  <ul class="names" data-names></ul>
-  <ul class="conflicts" data-conflicts role="status"></ul>
 
   <div class="flash" data-flash role="alertdialog" aria-live="assertive" tabindex="-1" hidden>
     <svg viewBox="0 0 24 24" aria-hidden="true"><path data-mark fill="none" stroke="currentColor" stroke-width="3.4"/></svg>
@@ -41,6 +43,7 @@
   <script type="application/json" data-list>{{ door.model_dump() | tojson }}</script>
 </main>
 {% endblock %}
+{% block footer %}{% endblock %}
 {% block scripts %}
 {% if event.status == "live" %}
 <script src="{{ asset('vendor/html5-qrcode-2.3.9.min.js') }}"></script>

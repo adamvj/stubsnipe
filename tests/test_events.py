@@ -5,9 +5,10 @@ import threading
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from sqlalchemy import create_engine, text
 
 from app.config import RedactingFormatter, Settings
-from app.db import Database, events
+from app.db import Database, events, guests
 from app.events import Events
 from app.models import CheckinRequest, EventForm, iso_utc
 from app.notifier import Notifier
@@ -32,6 +33,9 @@ class FakeNotifier:
 
     def send_reveal(self, event, guest):
         self._send("reveal", guest)
+
+    def send_message(self, event, guest):
+        self._send(f"message:{event.message}", guest)
 
     def send_cancelled(self, event, guest):
         self._send("cancelled", guest)
@@ -255,11 +259,40 @@ def test_edits_reach_guests_only_when_their_plans_change(db, night, notifier):
     assert notifier.sent == [("pass:confirmed", "a@example.com")]
 
 
-def test_nothing_can_be_edited_once_the_address_is_out(db, night):
-    event = make_event(db, night)
+def test_a_new_venue_after_the_reveal_reaches_everyone_who_had_the_old_one(db, night, notifier):
+    start = datetime.now(UTC) + timedelta(hours=1)
+    event = make_event(db, night, event_start_at=start, reveal_hours_before=0, capacity=2)
+    for name in "abc":
+        rsvp(night, event, name)
+    scan(night, event, db.guests_of(event.id)[1])
     event = move(db, event, reveal_at=timedelta(seconds=-1))
+    night.run()
+    notifier.sent.clear()
+
+    same = {"event_start_at": start, "reveal_hours_before": 0, "capacity": 2}
+    assert night.edit(event, form(**same, paper="blue"))
+    night.run()
+    assert notifier.sent == []
+
+    assert night.edit(db.event(event.id), form(**same, secret_address="Elsewhere"))
+    night.run()
+    night.run()
+    assert notifier.sent == [("reveal", "a@example.com")]  # b is inside, c is still waiting
+    assert db.event(event.id).secret_address == "Elsewhere"
+
+
+def test_an_edit_cannot_take_back_a_reveal(db, night):
+    stale = make_event(db, night)
+    event = move(db, stale, reveal_at=timedelta(seconds=-1))
+    assert not night.edit(stale, form())  # the form was opened before the address went out
+    assert night.edit(event, form(reveal_hours_before=1))
+    assert db.event(event.id).is_revealed
+
+
+def test_edits_stop_when_doors_open(db, night):
+    event = make_event(db, night)
+    event = move(db, event, reveal_at=timedelta(hours=-3), event_start_at=timedelta(seconds=-1))
     assert not night.edit(event, form(secret_address="Elsewhere"))
-    assert db.event(event.id).secret_address == ADDRESS
 
 
 def test_finished_events_are_closed(db, night):
@@ -267,6 +300,104 @@ def test_finished_events_are_closed(db, night):
     move(db, event, event_start_at=timedelta(days=-2))
     night.run()
     assert db.event(event.id).status == "completed"
+
+
+# --- the host's list --------------------------------------------------------
+
+
+def test_with_approval_on_nobody_gets_in_without_the_host(db, night, notifier):
+    event = make_event(db, night, capacity=5, approval=True)
+    ana, ben = rsvp(night, event, "ana"), rsvp(night, event, "ben")
+    assert (ana.status, ben.status) == ("waitlisted", "waitlisted")
+    assert db.admit(event.id, ben.id)
+    assert not db.admit(event.id, ben.id)
+    night.run()
+    assert sorted(notifier.sent) == [
+        ("pass:confirmed", "ben@example.com"),
+        ("pass:waitlisted", "ana@example.com"),
+    ]
+
+
+def test_a_removed_guest_loses_their_pass_and_cannot_come_back(db, night, notifier):
+    event = make_event(db, night)
+    guest = rsvp(night, event, "a")
+    assert db.remove_guest(event.id, guest.id)
+    assert scan(night, event, guest).result == "removed"
+    again, is_new = night.rsvp(event, "a", "a@example.com")
+    assert (again.status, is_new) == ("removed", False)
+    move(db, event, reveal_at=timedelta(seconds=-1))
+    night.run()
+    assert notifier.sent == []
+
+
+def test_guests_of_another_event_cannot_be_touched(db, night):
+    mine, other = make_event(db, night), make_event(db, night, approval=True)
+    guest = rsvp(night, other, "a")
+    assert not db.admit(mine.id, guest.id)
+    assert not db.remove_guest(mine.id, guest.id)
+
+
+def test_a_message_reaches_everyone_with_a_place_once(db, night, notifier):
+    event = make_event(db, night, capacity=2)
+    for name in "abc":
+        rsvp(night, event, name)
+    scan(night, event, db.guests_of(event.id)[0])
+    night.run()
+    notifier.sent.clear()
+
+    assert night.post_message(event, "Bring a coat")
+    assert not night.post_message(event, "And again")  # too soon
+    notifier.failing = "b@example.com"
+    night.run()
+    notifier.failing = None
+    rsvp(night, event, "late")
+    db.promote_next(event.id)
+    night.run()
+    night.run()
+    messages = [email for kind, email in notifier.sent if kind == "message:Bring a coat"]
+    assert messages == ["a@example.com", "b@example.com"]
+
+
+def test_guest_details_are_erased_a_month_after_the_event(db, night):
+    old, recent = make_event(db, night), make_event(db, night)
+    guest = rsvp(night, old, "Maya")
+    rsvp(night, recent, "Sam")
+    move(db, old, event_start_at=timedelta(days=-31))
+    move(db, recent, event_start_at=timedelta(days=-29))
+    night.run()
+    [erased] = db.guests_of(old.id)
+    assert "Maya" not in erased.model_dump_json()
+    assert db.guest_by_token(guest.qr_token) is None
+    assert db.headcount(old.id).confirmed == 1
+    assert db.guests_of(recent.id)[0].name == "Sam"
+
+
+def test_the_exported_list_is_safe_to_open_in_a_spreadsheet(db, night):
+    event = make_event(db, night)
+    night.rsvp(event, '=HYPERLINK("http://evil")', "a@example.com")
+    assert "'=HYPERLINK" in night.guest_csv(event)
+
+
+def test_a_database_from_an_earlier_version_is_brought_up_to_date(tmp_path):
+    url = f"sqlite:///{tmp_path}/old.db"
+    Database(url).init_schema()
+    engine = create_engine(url)
+    with engine.begin() as conn:
+        for table, column in [("events", "approval"), ("events", "message"),
+                              ("guests", "message_due_at")]:  # fmt: skip
+            conn.execute(text(f"ALTER TABLE {table} DROP COLUMN {column}"))
+        conn.execute(text("INSERT INTO accounts VALUES ('h', 'h@example.com', 'x')"))
+        columns = "id, account_id, slug, title, neighborhood, secret_address, timezone, "
+        columns += "event_start_at, reveal_at, capacity, paper, status, created_at"
+        when = "'2030-01-01T00:00:00.000000+00:00'"
+        values = f"'e', 'h', 's', 't', 'n', 'a', 'UTC', {when}, {when}, 5, 'pink', 'live', 'x'"
+        conn.execute(text(f"INSERT INTO events ({columns}) VALUES ({values})"))
+    db = Database(url)
+    db.init_schema()
+    db.init_schema()
+    assert db.event("e").approval is False
+    assert Events(db, FakeNotifier()).rsvp(db.event("e"), "a", "a@example.com")[1]
+    assert guests.c.message_due_at.nullable
 
 
 # --- the door --------------------------------------------------------------

@@ -3,8 +3,8 @@
 
 const root = document.querySelector("[data-door]");
 const part = (name) => root.querySelector(`[data-${name}]`);
-const EVENT = root.dataset.door;
-const QUEUE = `door-${EVENT}`; // scans the server hasn't heard about yet
+const API = root.dataset.api; // the host's address for this event, or the door staff's
+const QUEUE = `door-${root.dataset.door}`; // scans the server hasn't heard about yet
 const PATIENCE_MS = 4000;
 
 let guests = new Map(); // id -> guest
@@ -49,7 +49,7 @@ const online = (yes) => {
 /* Returns null when the server couldn't be reached, which is different from it saying no. */
 const ask = async (path, body) => {
   try {
-    const response = await fetch(`/api/events/${EVENT}/${path}`, {
+    const response = await fetch(`${API}/${path}`, {
       method: body ? "POST" : "GET",
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body && JSON.stringify(body),
@@ -57,7 +57,7 @@ const ask = async (path, body) => {
     });
     if (response.status >= 500) throw new Error("server trouble");
     online(true);
-    return { ok: response.ok, signedOut: response.status === 401, data: await response.json() };
+    return { ok: response.ok, signedOut: [401, 404].includes(response.status), data: await response.json() };
   } catch {
     online(false);
     return null;
@@ -104,7 +104,7 @@ const sync = async () => {
   while (queue.length) {
     const { guest_id, scan_id, name, at } = queue[0];
     const reply = await ask("checkin", { guest_id, scan_id });
-    if (!reply || reply.signedOut) break; // keep the queue until someone signs back in
+    if (!reply || reply.signedOut) break; // keep the queue until this phone is let back in
     if (reply.ok && reply.data.result !== "valid") {
       const line = document.createElement("li");
       line.textContent = `${name} was let in here at ${clock(at)} without a signal, but had already been checked in or removed. Two people may have used that pass.`;
@@ -128,6 +128,7 @@ const ANSWERS = {
   already_scanned: ["no", "Already scanned"],
   waitlisted: ["no", "On the waitlist"],
   cancelled: ["no", "Not coming"],
+  removed: ["no", "Off the list"],
   invalid: ["no", "Not a pass for this event"],
 };
 let closing;
@@ -170,20 +171,34 @@ part("start-camera").addEventListener("click", async ({ currentTarget: button })
     const box = (w, h) => { const side = Math.floor(Math.min(w, h) * 0.75); return { width: side, height: side }; };
     await reader.start({ facingMode: "environment" }, { fps: 12, qrbox: box }, onRead, () => {});
     button.hidden = true;
+    stayAwake();
   } catch {
     part("camera-error").textContent = "The camera didn't start. Allow camera access for this site, or find guests by name below.";
     button.disabled = false;
   }
 });
 
+/* A phone that locks itself between guests is no use at a door. */
+const stayAwake = async () => {
+  try { await navigator.wakeLock?.request("screen"); } catch {}
+};
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && part("start-camera").hidden) stayAwake();
+});
+
 /* --- finding someone by name --- */
 
 const showNames = () => {
   const words = part("search").value.trim().toLowerCase();
-  const found = words ? [...guests.values()].filter((guest) => guest.name.toLowerCase().includes(words)).slice(0, 8) : [];
+  const all = [...guests.values()];
+  // With nothing typed, show who just came in.
+  const found = words
+    ? all.filter((guest) => guest.name.toLowerCase().includes(words)).slice(0, 8)
+    : all.filter((guest) => guest.checked_in_at).sort((a, b) => (a.checked_in_at < b.checked_in_at ? 1 : -1)).slice(0, 5);
+  part("names-label").textContent = found.length ? (words ? "" : "Just in") : words ? "Nobody by that name" : "";
   part("names").replaceChildren(...found.map((guest) => {
     const [item, button] = [document.createElement("li"), document.createElement("button")];
-    const label = { confirmed: "Check in", checked_in: "Inside", waitlisted: "Waiting", cancelled: "Not coming" }[guest.status];
+    const label = { confirmed: "Check in", checked_in: `In at ${clock(guest.checked_in_at)}`, waitlisted: "Waiting", cancelled: "Not coming", removed: "Off the list" }[guest.status];
     item.append(Object.assign(document.createElement("span"), { textContent: guest.name }), button);
     button.textContent = label;
     button.className = "plain";

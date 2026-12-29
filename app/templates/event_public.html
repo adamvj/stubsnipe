@@ -1,32 +1,45 @@
 {% extends "base.html" %}
 {% import "_flyer.html" as f %}
 {% block title %}{{ event.title }}, {{ event.neighborhood }}{% endblock %}
+{% block meta %}
+<meta name="robots" content="noindex">
+<meta property="og:title" content="{{ event.title }}">
+<meta property="og:description" content="{{ event.neighborhood }}. {{ event.starts }}. RSVP and the address is sent to you.">
+<meta property="og:image" content="{{ settings.base_url }}/e/{{ event.slug }}/flyer.png?shape=link">
+<meta name="twitter:card" content="summary_large_image">
+{% endblock %}
 
 {% block body %}
-<main class="wrap single">
-  <article class="flyer paper-{{ paper }}">
-    {{ f.flyer_head(event.title, event.neighborhood, event.starts) }}
-    <div class="address">
-      <p class="label">Address</p>
-      <p>{{ f.redacted() }}</p>
-      {% if not closed %}<p data-countdown="{{ event.reveal_at }}" data-done="It's out. Guests on the list have it.">Sent to the list before doors</p>{% endif %}
+<main class="wrap sheet">
+  <article class="flyer paper-{{ paper }} {{ 'split' if not closed }}">
+    <div>
+      {{ f.flyer_head(event.title, event.neighborhood, event.starts) }}
+      <div class="address">
+        <p class="label">Address</p>
+        <p>{{ f.redacted() }}</p>
+        {% if not closed %}<p data-countdown="{{ event.reveal_at }}" data-done="It's out. Guests on the list have it.">Sent to the list before doors</p>{% endif %}
+      </div>
+      {% if closed %}<p class="lead"><b>{{ "This event is cancelled." if event.status == "cancelled" else "This one's over." }}</b></p>{% endif %}
     </div>
 
-    {% if event.status == "cancelled" %}
-    <p class="lead"><b>This event is cancelled.</b></p>
-    {% elif closed %}
-    <p class="lead"><b>This one's over.</b></p>
-    {% else %}
-    <form class="rsvp" data-rsvp="{{ event.slug }}" novalidate>
-      <h2>{{ "%d %s left" | format(event.spots_left, "spot" if event.spots_left == 1 else "spots") if event.spots_left else "It's full" }}</h2>
-      <label class="field">Your name<input name="name" required maxlength="80" autocomplete="name"></label>
-      <label class="field">Your email<input name="email" type="email" required autocomplete="email"></label>
-      <p class="error" role="alert"></p>
-      <button class="button dark">{{ "Get on the list" if event.spots_left else "Join the waitlist" }}</button>
-      <p class="small">Your pass and the address go to this email. The host can see your name and email.</p>
-    </form>
-    <div class="after-rsvp" role="status" hidden><p class="lead"></p><a class="button dark" hidden>See your pass (demo)</a></div>
+    {% if not closed %}
+    <div class="stub">
+      <form data-rsvp="{{ event.slug }}" novalidate>
+        <h2>{% if event.approval %}Ask to join{% elif event.spots_left %}{{ event.spots_left }} {{ "spot" if event.spots_left == 1 else "spots" }} left{% else %}It's full{% endif %}</h2>
+        {% if event.approval %}<p>The host picks who comes.</p>{% endif %}
+        <label class="field">Your name<input name="name" required maxlength="80" autocomplete="name" enterkeyhint="next"></label>
+        <label class="field">Your email<input name="email" type="email" required autocomplete="email" enterkeyhint="send"></label>
+        <p class="error" role="alert"></p>
+        <button class="button dark">{% if event.approval %}Send request{% elif event.spots_left %}Get on the list{% else %}Join the waitlist{% endif %}</button>
+        <p class="small">Your pass and the address go to this email. The host sees your name and email. <a href="/privacy">Privacy</a></p>
+      </form>
+      <div class="after-rsvp" role="status" hidden>
+        <h2>Check your email</h2><p class="lead"></p>
+        <a class="button dark" hidden>See your pass (demo)</a>
+      </div>
+    </div>
     {% endif %}
   </article>
 </main>
 {% endblock %}
+{% block footer %}{% endblock %}

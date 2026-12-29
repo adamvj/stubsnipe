@@ -2,23 +2,25 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>{% block title %}{{ settings.app_name }}{% endblock %}</title>
   {% block meta %}<meta name="robots" content="noindex">{% endblock %}
   <meta name="theme-color" content="#0B0B0F">
   <meta name="color-scheme" content="dark">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23F4F03A' d='M3 2h26v28H3z'/%3E%3Cpath fill='%230B0B0F' d='M7 8h18v5H7zM7 16h11v5H7z'/%3E%3C/svg%3E">
+  <link rel="icon" href="{{ asset('icon.svg') }}">
+  <link rel="apple-touch-icon" href="{{ asset('icon-180.png') }}">
   <link rel="preload" href="/static/fonts/league-gothic.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ asset('site.css') }}">
 </head>
 <body class="{% block body_class %}{% endblock %}">
   {% block header %}
   <header class="wrap masthead">
-    <a href="/" class="wordmark">{{ settings.app_name }}</a>
+    <a href="/" class="wordmark"><svg viewBox="0 0 26 13" aria-hidden="true"><path fill-rule="evenodd" d="M0 0h12v4h14v9h-4V8h-3v4h-4V8h-3v4H0zM4 4v4h4V4z"/></svg>{{ settings.app_name }}</a>
     <nav>{% block nav %}{% endblock %}</nav>
   </header>
   {% endblock %}
   {% block body %}{% endblock %}
+  {% block footer %}<footer class="wrap foot"><p>{{ settings.app_name }} runs the guest list. The host is responsible for the event, the venue and its permits. <a href="/privacy">Privacy</a></p></footer>{% endblock %}
   <script src="{{ asset('app.js') }}"></script>
   {% block scripts %}{% endblock %}
 </body>

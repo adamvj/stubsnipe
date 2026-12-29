@@ -20,8 +20,9 @@ from pydantic import (
 )
 
 EventStatus = Literal["pending_payment", "live", "completed", "cancelled"]
-GuestStatus = Literal["confirmed", "waitlisted", "checked_in", "cancelled"]
-ScanResult = Literal["valid", "already_scanned", "waitlisted", "cancelled", "invalid"]
+# "cancelled" is a guest who gave up their place. "removed" is one the host took off the list.
+GuestStatus = Literal["confirmed", "waitlisted", "checked_in", "cancelled", "removed"]
+ScanResult = Literal["valid", "already_scanned", "waitlisted", "cancelled", "removed", "invalid"]
 Paper = Literal["pink", "yellow", "orange", "blue"]
 
 EVENT_LENGTH = timedelta(hours=18)  # after this the event is over and its job is done
@@ -55,8 +56,13 @@ class Event(BaseModel):
     capacity: int
     payment_note: str | None = None
     paper: Paper = "pink"
+    approval: bool = False  # the host says yes to each guest, so nobody is confirmed on their own
     status: EventStatus
     stripe_session_id: str | None = None
+    door_key: str | None = None  # opens the door page, and nothing else, without signing in
+    message: str | None = None
+    message_at: str | None = None
+    changed_at: str | None = None  # last edit made after the address went out
     revealed_at: str | None = None
     cancelled_at: str | None = None
     created_at: str
@@ -68,6 +74,14 @@ class Event(BaseModel):
     @property
     def is_over(self) -> bool:
         return datetime.fromisoformat(self.event_start_at) + EVENT_LENGTH < datetime.now(UTC)
+
+    @property
+    def doors_open(self) -> bool:
+        return self.event_start_at <= iso_utc()
+
+    @property
+    def can_edit(self) -> bool:
+        return self.status in ("pending_payment", "live") and not self.doors_open
 
     @property
     def starts(self) -> str:
@@ -103,6 +117,7 @@ class Guest(BaseModel):
     pass_sent_at: str | None = None
     reveal_sent_at: str | None = None
     cancel_sent_at: str | None = None
+    message_due_at: str | None = None  # set while they're owed the host's latest message
     checked_in_at: str | None = None
     created_at: str
 
@@ -142,6 +157,7 @@ class EventForm(BaseModel):
     capacity: int = Field(gt=0, le=10_000)
     payment_note: Notes | None = None
     paper: Paper = "pink"
+    approval: bool = False
 
     @field_validator("event_start_at")
     @classmethod
@@ -174,6 +190,12 @@ class RsvpRequest(BaseModel):
 
     name: Annotated[str, StringConstraints(min_length=1, max_length=80)]
     email: EmailStr
+
+
+class MessageRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    message: Annotated[str, StringConstraints(min_length=1, max_length=500)]
 
 
 class CheckinRequest(BaseModel):
@@ -220,6 +242,7 @@ class PublicEvent(BaseModel):
     status: EventStatus
     capacity: int
     spots_left: int
+    approval: bool
 
 
 class HostEvent(BaseModel):
@@ -235,6 +258,7 @@ class HostEvent(BaseModel):
     capacity: int
     payment_note: str | None
     paper: Paper
+    approval: bool
     status: EventStatus
     headcount: Headcount
 

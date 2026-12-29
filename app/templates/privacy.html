@@ -1,0 +1,18 @@
+{% extends "base.html" %}
+{% block title %}Privacy | {{ settings.app_name }}{% endblock %}
+{% block body %}
+<main class="wrap plain-page">
+  <h1>Privacy</h1>
+  <h2>If you RSVP</h2>
+  <p>We keep your name, your email address, and whether and when you were scanned at the door. The host sees all of that. Door staff see your name and status, not your email. Nobody else on the list sees anything about you.</p>
+  <p>We only email you about that event: your pass, the address, and any message, change or cancellation from the host.</p>
+  <h2>If you host</h2>
+  <p>We keep your email address and your events, including past addresses, so you can run one again. Stripe handles your card. We never see the number.</p>
+  <h2>How long it's kept</h2>
+  <p>Guests' names, emails and passes are deleted 30 days after the event. Only the headcount stays. Hosts can download their list before then.</p>
+  <h2>Who else handles it</h2>
+  <p>Google Cloud runs the site, Resend sends the email and Stripe takes payment. We don't sell data, show ads or use trackers.</p>
+  <h2>Cookies</h2>
+  <p>Hosts get one cookie, which keeps them signed in. Guests get none. A door phone stores check-ins it couldn't send until it's back online.</p>
+</main>
+{% endblock %}

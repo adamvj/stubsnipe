@@ -3,12 +3,14 @@
 import hashlib
 import hmac
 import secrets
+import threading
+import time
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import (
@@ -30,6 +32,7 @@ from app.accounts import SESSION_LIFETIME, Accounts
 from app.config import Settings, configure_logging
 from app.db import Database
 from app.events import Events
+from app.flyers import flyer_png
 from app.models import (
     Account,
     CheckinRequest,
@@ -42,6 +45,7 @@ from app.models import (
     Health,
     HostEvent,
     JobSummary,
+    MessageRequest,
     NextStep,
     PublicEvent,
     RsvpRequest,
@@ -82,6 +86,8 @@ class Services:
     accounts: Accounts
     payments: Payments
     events: Events
+    rsvp_limit: "RateLimit"
+    visit_limit: "RateLimit"
 
 
 def build_services(settings: Settings) -> Services:
@@ -94,6 +100,9 @@ def build_services(settings: Settings) -> Services:
         accounts=Accounts(db, notifier),
         payments=Payments(settings, db),
         events=Events(db, notifier),
+        # Loose enough for a group sharing one connection.
+        rsvp_limit=RateLimit(20, timedelta(hours=1)),
+        visit_limit=RateLimit(30, timedelta(hours=1)),
     )
 
 
@@ -135,7 +144,7 @@ async def _headers(request: Request, call_next) -> Response:
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Frame-Options"] = "SAMEORIGIN"
     if not request.url.path.startswith("/static/"):
-        response.headers["Cache-Control"] = "no-store"
+        response.headers.setdefault("Cache-Control", "no-store")
     return response
 
 
@@ -206,6 +215,36 @@ def require_admin(
         raise HTTPException(403, "Admin token required")
 
 
+class RateLimit:
+    """Slows down anyone repeating something from one address. Kept in memory, per process."""
+
+    def __init__(self, times: int, per: timedelta):
+        self._times = times
+        self._per = per.total_seconds()
+        self._recent: dict[str, list[float]] = {}
+        self._lock = threading.Lock()
+
+    def check(self, *who: str) -> None:
+        now = time.monotonic()
+        key = "|".join(who)
+        with self._lock:
+            if len(self._recent) > 10_000:
+                self._recent = {k: v for k, v in self._recent.items() if v[-1] > now - self._per}
+            recent = [moment for moment in self._recent.get(key, []) if moment > now - self._per]
+            if len(recent) >= self._times:
+                raise HTTPException(429, "Too many tries from this connection. Wait an hour.")
+            self._recent[key] = [*recent, now]
+
+
+def caller(request: Request) -> str:
+    """The visitor's address. Cloud Run adds it last, after anything the visitor claimed."""
+    forwarded = request.headers.get("x-forwarded-for", "")
+    return forwarded.rsplit(",", 1)[-1].strip() or (request.client.host if request.client else "")
+
+
+CallerDep = Annotated[str, Depends(caller)]
+
+
 def _start_session(response: Response, services: Services, token: str) -> None:
     response.set_cookie(
         COOKIE,
@@ -241,14 +280,23 @@ def home(request: Request, services: ServicesDep, visitor: VisitorDep):
         return _page(request, "index.html", services)
     mine = services.db.events_of(visitor.id)
     counts = {event.id: services.db.headcount(event.id) for event in mine}
-    return _page(request, "dashboard.html", services, host=visitor, events=mine, counts=counts)
+    # Soonest first for what's coming, most recent first for what's done.
+    coming = [e for e in reversed(mine) if e.status in ("pending_payment", "live")]
+    past = [e for e in mine if e not in coming]
+    return _page(request, "dashboard.html", services, coming=coming, past=past, counts=counts)
 
 
 @router.get("/events/new", response_class=HTMLResponse)
-def new_event_page(request: Request, services: ServicesDep, visitor: VisitorDep):
+def new_event_page(
+    request: Request, services: ServicesDep, visitor: VisitorDep, like: str | None = None
+):
+    """`like` is one of the host's past events to start from."""
     if visitor is None:
         return RedirectResponse("/sign-in", status_code=303)
-    return _page(request, "event_form.html", services, event=None)
+    before = services.db.event(like) if like else None
+    if before and before.account_id != visitor.id:
+        before = None
+    return _page(request, "event_form.html", services, event=None, start_from=before)
 
 
 @router.get("/events/{event_id}", response_class=HTMLResponse)
@@ -279,9 +327,9 @@ def edit_event_page(request: Request, event_id: str, services: ServicesDep, visi
     event, instead = _host_event(request, event_id, services, visitor)
     if instead:
         return instead
-    if event.is_revealed or event.status not in ("pending_payment", "live"):
+    if not event.can_edit:
         return RedirectResponse(f"/events/{event.id}", status_code=303)
-    return _page(request, "event_form.html", services, event=event)
+    return _page(request, "event_form.html", services, event=event, start_from=event)
 
 
 @router.get("/door/{event_id}", response_class=HTMLResponse)
@@ -289,15 +337,31 @@ def door_page(request: Request, event_id: str, services: ServicesDep, visitor: V
     event, instead = _host_event(request, event_id, services, visitor)
     if instead:
         return instead
+    return _door(request, event, services, api=f"/api/events/{event.id}")
+
+
+@router.get("/d/{door_key}", response_class=HTMLResponse)
+def door_staff_page(request: Request, door_key: str, services: ServicesDep):
+    """The same door, for whoever the host sent the link to. It leads nowhere else."""
+    event = services.db.event_by_door_key(door_key)
+    if event is None:
+        return _page(request, "missing.html", services, status=404)
+    return _door(request, event, services, api=f"/api/door/{door_key}", staff=True)
+
+
+def _door(request: Request, event: Event, services: Services, api: str, staff: bool = False):
     demo = services.settings.demo_mode
     return _page(
         request,
         "door.html",
         services,
-        event=event,
+        # Only what the page shows. Staff don't get the address or anyone's email.
+        event={"id": event.id, "title": event.title, "status": event.status},
+        api=api,
+        staff=staff,
         door=services.events.door_list(event),
         # Real tokens, so the demo can scan without a second device. Never outside demo mode.
-        demo_passes=[g for g in services.db.guests_of(event.id)][:6] if demo else [],
+        demo_passes=services.db.guests_of(event.id)[:6] if demo else [],
     )
 
 
@@ -312,6 +376,15 @@ def public_event_page(request: Request, slug: str, services: ServicesDep):
     return _page(
         request, "event_public.html", services, event=view, paper=event.paper, closed=closed
     )
+
+
+@router.get("/e/{slug}/flyer.png")
+def flyer_image(
+    event: PublicEventDep, services: ServicesDep, shape: Literal["story", "link"] = "story"
+) -> Response:
+    link = f"{services.settings.base_url}/e/{event.slug}"
+    png = flyer_png(services.events.public_view(event), event.paper, link, shape)
+    return Response(png, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
 
 
 @router.get("/pass/{qr_token}", response_class=HTMLResponse)
@@ -330,8 +403,14 @@ def pass_page(request: Request, qr_token: str, services: ServicesDep):
         paper=event.paper,
         reveals=event.reveals,
         payment_note=event.payment_note if guest.is_in else None,
+        message=event.message if guest.is_in else None,
         address=address if event.is_revealed and guest.is_in else None,
     )
+
+
+@router.get("/privacy", response_class=HTMLResponse)
+def privacy_page(request: Request, services: ServicesDep):
+    return _page(request, "privacy.html", services)
 
 
 @router.get("/sign-in", response_class=HTMLResponse)
@@ -362,8 +441,9 @@ def redeem_sign_in_link(token: str, services: ServicesDep) -> RedirectResponse:
 
 
 @router.post("/api/sign-in")
-def request_sign_in(body: EmailRequest, services: ServicesDep) -> NextStep:
+def request_sign_in(body: EmailRequest, services: ServicesDep, who: CallerDep) -> NextStep:
     """An email address alone never signs anyone in. It only gets a link sent to it."""
+    services.visit_limit.check(who, "sign-in")
     if services.settings.demo_mode:
         raise HTTPException(409, "The demo has no sign-in. Open it from the home page.")
     services.accounts.send_link(services.db.get_or_create_account(body.email))
@@ -394,7 +474,7 @@ def edit_event(
     body: EventForm, event: OwnEventDep, services: ServicesDep, background: BackgroundTasks
 ) -> NextStep:
     if not services.events.edit(event, body):
-        raise HTTPException(409, "The address is already out, so this event can't be changed.")
+        raise HTTPException(409, "This event can't be changed any more. Reload the page.")
     background.add_task(services.events.send_due)
     return NextStep(redirect_url=f"/events/{event.id}")
 
@@ -434,6 +514,51 @@ def promote_waitlist(
     return NextStep(message=f"{guest.name} is in. Their pass is on its way.")
 
 
+@router.post("/api/events/{event_id}/guests/{guest_id}/admit")
+def admit_guest(
+    guest_id: str, event: OwnEventDep, services: ServicesDep, background: BackgroundTasks
+) -> NextStep:
+    if event.status != "live" or not services.db.admit(event.id, guest_id):
+        raise HTTPException(409, "They're not waiting any more. Reload the page.")
+    background.add_task(services.events.send_due)
+    return NextStep(message="They're in. Their pass is on its way.")
+
+
+@router.post("/api/events/{event_id}/guests/{guest_id}/remove")
+def remove_guest(guest_id: str, event: OwnEventDep, services: ServicesDep) -> NextStep:
+    if not services.db.remove_guest(event.id, guest_id):
+        raise HTTPException(409, "They can't be removed now. Reload the page.")
+    return NextStep(message="Removed. Their pass no longer works.")
+
+
+@router.post("/api/events/{event_id}/message")
+def message_guests(
+    body: MessageRequest, event: OwnEventDep, services: ServicesDep, background: BackgroundTasks
+) -> NextStep:
+    if event.status != "live":
+        raise HTTPException(409, "This event isn't live.")
+    if not services.events.post_message(event, body.message):
+        raise HTTPException(409, "You just sent one. Wait two minutes before the next.")
+    background.add_task(services.events.send_due)
+    return NextStep(message="On its way to everyone on the list.")
+
+
+@router.post("/api/events/{event_id}/door-link")
+def make_door_link(event: OwnEventDep, services: ServicesDep) -> NextStep:
+    if services.events.door_link_key(event) is None:
+        raise HTTPException(409, "This event isn't live.")
+    return NextStep(message="New door link made. Any older one has stopped working.")
+
+
+@router.get("/api/events/{event_id}/guests.csv")
+def export_guests(event: OwnEventDep, services: ServicesDep) -> Response:
+    return Response(
+        services.events.guest_csv(event),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f'attachment; filename="{event.slug}-guests.csv"'},
+    )
+
+
 @router.get("/api/events/{event_id}/door")
 def door_list(event: OwnEventDep, services: ServicesDep) -> DoorList:
     return services.events.door_list(event)
@@ -446,6 +571,28 @@ def check_in(body: CheckinRequest, event: OwnEventDep, services: ServicesDep) ->
     return services.events.check_in(event, body)
 
 
+def door_event(door_key: str, services: ServicesDep) -> Event:
+    event = services.db.event_by_door_key(door_key)
+    if event is None:
+        raise HTTPException(404, "This door link has stopped working. Ask the host for a new one.")
+    return event
+
+
+DoorEventDep = Annotated[Event, Depends(door_event)]
+
+
+@router.get("/api/door/{door_key}/door")
+def staff_door_list(event: DoorEventDep, services: ServicesDep) -> DoorList:
+    return door_list(event, services)
+
+
+@router.post("/api/door/{door_key}/checkin")
+def staff_check_in(
+    body: CheckinRequest, event: DoorEventDep, services: ServicesDep
+) -> CheckinResponse:
+    return check_in(body, event, services)
+
+
 # --- guest API -------------------------------------------------------------
 
 
@@ -456,15 +603,22 @@ def public_event_detail(event: PublicEventDep, services: ServicesDep) -> PublicE
 
 @router.post("/api/public/events/{slug}/rsvp")
 def rsvp(
-    body: RsvpRequest, event: PublicEventDep, services: ServicesDep, background: BackgroundTasks
+    body: RsvpRequest,
+    event: PublicEventDep,
+    services: ServicesDep,
+    background: BackgroundTasks,
+    who: CallerDep,
 ) -> RsvpResponse:
     """Passes go to the inbox, never back to the browser. Otherwise a made-up address would be
     enough to get one, and typing a friend's would hand over theirs."""
+    services.rsvp_limit.check(who, event.id)
     outcome = services.events.rsvp(event, body.name, body.email)
     if outcome is None:
         raise HTTPException(409, "This event isn't taking RSVPs.")
     background.add_task(services.events.send_due)
     guest, is_new = outcome
+    if guest.status == "removed":
+        raise HTTPException(409, "That email can't RSVP to this event. Ask the host.")
     if not is_new:
         return RsvpResponse(
             status="check_email",
@@ -472,6 +626,8 @@ def rsvp(
         )
     if guest.status == "confirmed":
         message = f"You're on the list. We've sent your pass to {guest.email}."
+    elif event.approval:
+        message = f"You've asked to join. If the host says yes, we'll write to {guest.email}."
     else:
         message = f"It's full, so you're on the waitlist. We'll write to {guest.email}."
     demo = services.settings.demo_mode
@@ -489,6 +645,19 @@ def pass_qr(guest: PassDep) -> Response:
     return Response(qr_png(guest.qr_token), media_type="image/png")
 
 
+@router.get("/api/pass/{qr_token}/event.ics")
+def pass_calendar(guest: PassDep, services: ServicesDep) -> Response:
+    if not guest.is_in:
+        raise HTTPException(404, "This guest doesn't have a pass yet.")
+    event = services.db.event(guest.event_id)
+    link = f"{services.settings.base_url}/pass/{guest.qr_token}"
+    return Response(
+        calendar_file(event, link),
+        media_type="text/calendar; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="event.ics"'},
+    )
+
+
 @router.post("/api/pass/{qr_token}/cancel")
 def give_up_place(guest: PassDep, services: ServicesDep) -> NextStep:
     if not services.db.cancel_guest(guest.id):
@@ -500,10 +669,11 @@ def give_up_place(guest: PassDep, services: ServicesDep) -> NextStep:
 
 
 @router.post("/api/demo/start")
-def start_demo(services: ServicesDep, response: Response) -> NextStep:
+def start_demo(services: ServicesDep, response: Response, who: CallerDep) -> NextStep:
     """Every visitor gets their own host account and event, so they can't disturb each other."""
     if not services.settings.demo_mode:
         raise HTTPException(404)
+    services.visit_limit.check(who, "demo")
     host = services.db.get_or_create_account(f"demo-{secrets.token_hex(8)}@demo.invalid")
     event = services.events.seed_demo(host.id)
     _start_session(response, services, services.accounts.start_session(host.id))
@@ -554,6 +724,42 @@ def health(services: ServicesDep) -> Health:
 
 def money(cents: int) -> str:
     return f"${cents // 100}" if cents % 100 == 0 else f"${cents / 100:.2f}"
+
+
+def calendar_file(event: Event, link: str) -> str:
+    """One event for a phone's calendar. The address is only in it once it's out."""
+
+    def text(value: str) -> str:
+        for plain, escaped in (
+            ("\\", "\\\\"),
+            (";", "\\;"),
+            (",", "\\,"),
+            ("\n", "\\n"),
+            ("\r", ""),
+        ):
+            value = value.replace(plain, escaped)
+        return value
+
+    def moment(value: datetime) -> str:
+        return value.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
+
+    doors = datetime.fromisoformat(event.event_start_at)
+    lines = [
+        "BEGIN:VCALENDAR",
+        "VERSION:2.0",
+        "PRODID:-//Latekey//EN",
+        "BEGIN:VEVENT",
+        f"UID:{event.id}",
+        f"DTSTAMP:{moment(datetime.now(UTC))}",
+        f"DTSTART:{moment(doors)}",
+        f"DTEND:{moment(doors + timedelta(hours=4))}",  # hosts don't give an end time
+        f"SUMMARY:{text(event.title)}",
+        f"LOCATION:{text(event.secret_address if event.is_revealed else event.neighborhood)}",
+        f"DESCRIPTION:{text('Your pass: ' + link)}",
+        "END:VEVENT",
+        "END:VCALENDAR",
+    ]
+    return "\r\n".join(lines) + "\r\n"
 
 
 def asset(name: str) -> str:

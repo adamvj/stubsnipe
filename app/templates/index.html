@@ -3,8 +3,29 @@
 {% set price = settings.event_price_cents | money %}
 
 {% block title %}{{ settings.app_name }}: the address comes last{% endblock %}
-{% block meta %}<meta name="description" content="Guest lists, timed address reveals and door scanning for events with a secret location.">{% endblock %}
-{% block nav %}{% if not settings.demo_mode %}<a href="/sign-in">Sign in</a>{% endif %}{% endblock %}
+{% block meta %}
+<meta name="description" content="Guest lists, timed address reveals and door scanning for events with a secret location.">
+<meta property="og:title" content="{{ settings.app_name }}: the address comes last">
+<meta property="og:description" content="Guest lists, timed address reveals and door scanning for events with a secret location.">
+<meta property="og:image" content="{{ settings.base_url }}{{ asset('preview.png') }}">
+<meta name="twitter:card" content="summary_large_image">
+{% endblock %}
+{% block nav %}<a href="#questions">Questions</a>{% if not settings.demo_mode %}<a href="/sign-in">Sign in</a>{% endif %}{% endblock %}
+
+{% macro start(id) %}
+{% if settings.demo_mode %}
+<button class="button" data-send="/api/demo/start">Open the demo</button>
+<p class="small">Your own practice event, with guests already on the list. Nothing is charged and no email is sent.</p>
+{% else %}
+<form class="inline" data-post="/api/sign-in" novalidate>
+  <label class="hush" for="{{ id }}">Your email</label>
+  <input id="{{ id }}" name="email" type="email" autocomplete="email" required placeholder="you@email.com">
+  <button class="button">Make a flyer</button>
+  <p class="error" role="alert"></p><p class="note" role="status"></p>
+</form>
+<p class="small">Free to set up. {{ price }} per event when you put it live.</p>
+{% endif %}
+{% endmacro %}
 
 {% block body %}
 <main>
@@ -12,23 +33,12 @@
     <div class="pitch">
       <h1>The address comes last.</h1>
       <p class="lead">Put up a flyer and take RSVPs. Your guests get the location two hours before doors, with a pass that lets one person in.</p>
-      {% if settings.demo_mode %}
-      <button class="button" data-send="/api/demo/start">Open the demo</button>
-      <p class="small">Your own practice event, with guests already on the list. Nothing is charged and no email is sent.</p>
-      {% else %}
-      <form class="inline" data-email-form novalidate>
-        <label class="hush" for="start-email">Your email</label>
-        <input id="start-email" name="email" type="email" autocomplete="email" required placeholder="you@email.com">
-        <button class="button">Make a flyer</button>
-        <p class="error" role="alert"></p><p class="note" role="status"></p>
-      </form>
-      <p class="small">Free to set up. {{ price }} per event when you put it live.</p>
-      {% endif %}
+      {{ start("start-email") }}
       <p class="error" role="alert" id="action-error"></p>
     </div>
 
     <div class="flyer paper-pink tilt" data-reveal-demo>
-      {{ f.flyer_head("Low Ceiling", "East Austin", "Sat, Jan 9 at 10:00 PM CST", "h2") }}
+      {{ f.flyer_head("Low Ceiling", "East Austin", "Saturday at 10:00 PM", "h2") }}
       <div class="address">
         <p class="label">Address</p>
         <p class="hidden-part">{{ f.redacted() }}</p>
@@ -38,6 +48,17 @@
     </div>
   </section>
 
+  <section class="wrap night">
+    <h2>One night, start to finish</h2>
+    <ol>
+      <li><b>Monday</b><div><h3>The flyer goes up</h3><p>Post the picture to your story or paste the link in a chat. It says what, when and which part of town.</p></div></li>
+      <li><b>All week</b><div><h3>The list fills</h3><p>Take everyone until it's full, or say yes to each person yourself. After that, people wait in line.</p></div></li>
+      <li><b>8:00 PM</b><div><h3>The address goes out</h3><p>Everyone on the list gets it by email. Nobody else does.</p></div></li>
+      <li><b>8:40 PM</b><div><h3>The venue falls through</h3><p>Change the address once. Everyone who had the old one gets the new one.</p></div></li>
+      <li><b>10:00 PM</b><div><h3>Doors</h3><p>Send your door staff a link. Their phone is the scanner, and there's nothing to install.</p></div></li>
+    </ol>
+  </section>
+
   <section class="wrap door-demo">
     <div class="screen" data-scan-demo data-state="ready" aria-live="assertive">
       <p class="verdict">Ready to scan</p>
@@ -45,21 +66,27 @@
     </div>
     <div>
       <h2>Each pass works once.</h2>
-      <p class="lead">Scan with any phone's browser. If the same pass turns up again, the screen goes red and shows when it was first used.</p>
+      <p class="lead">If the same pass turns up again, the screen goes red and shows when it was first used. It keeps working when the signal drops.</p>
       <button type="button" class="button" data-scan>Scan Maya's pass</button>
-      <p class="small">A pass can still be handed to a friend before it's used. That's why the name fills the screen, so your door can ask for it.</p>
     </div>
   </section>
 
-  <section class="wrap facts">
-    <h2>What you get for {{ price }}</h2>
-    <ul>
-      <li><b>One event, one payment.</b> No monthly plan and nothing taken from your door.</li>
-      <li><b>A guest limit.</b> When it's full, the next person joins a waitlist. You choose when to let them in.</li>
-      <li><b>Door checks that survive bad signal.</b> Open the door page while you're online and it keeps scanning if the connection drops.</li>
-      <li><b>Your cover, your way.</b> Add a payment note for confirmed guests. We never touch that money.</li>
-    </ul>
+  <section class="wrap facts" id="questions">
+    <h2>Questions</h2>
+    <div>
+      <details open><summary>What does it cost?</summary><p>{{ price }} for each event you put live, however many people come. There's no monthly plan, and guests pay nothing.</p></details>
+      <details><summary>Can someone share the address anyway?</summary><p>Yes, once they have it. That's why it goes out late, and why knowing the address doesn't get you in. You also need a pass.</p></details>
+      <details><summary>Can someone forward their pass?</summary><p>They can hand it to a friend, but only one of them gets in. The door screen shows the guest's name in large type, so your staff can ask for it.</p></details>
+      <details><summary>Do guests need an app?</summary><p>No, and they don't need an account either. They RSVP with an email address, and their pass is a web page.</p></details>
+      <details><summary>Can I charge a cover?</summary><p>Add a payment note, like a Venmo name, and confirmed guests will see it. {{ settings.app_name }} never handles that money.</p></details>
+      <details><summary>What happens to my guest list afterwards?</summary><p>You can download it. Names and emails are deleted 30 days after the event.</p></details>
+    </div>
+  </section>
+
+  <section class="wrap closer">
+    <h2>Got a place in mind?</h2>
+    <p class="lead">Don't tell us yet.</p>
+    {{ start("start-email-again") }}
   </section>
 </main>
-<footer class="wrap foot"><p>{{ settings.app_name }} runs the guest list. The host is responsible for the event, the venue and its permits.</p></footer>
 {% endblock %}

@@ -13,7 +13,7 @@ from app.config import Settings
 from app.db import Database
 from app.models import Event
 
-logger = logging.getLogger("stubsnipe.payments")
+logger = logging.getLogger("latekey.payments")
 
 # The second event covers bank debits and other methods that settle after checkout closes.
 PAID_EVENTS = {"checkout.session.completed", "checkout.session.async_payment_succeeded"}

@@ -1,81 +1,115 @@
 {% extends "base.html" %}
 {% import "_flyer.html" as f %}
+{% set live = event.status == "live" %}
+{% macro row(guest) %}
+<li data-name="{{ guest.name | lower }} {{ guest.email | lower }}">
+  <p><b>{{ guest.name }}</b><span>{{ guest.email }}</span></p>
+  <p class="status">{{ {"confirmed": "On the list", "waitlisted": "Asking" if event.approval else "Waiting", "checked_in": "Inside", "cancelled": "Can't come", "removed": "Removed"}[guest.status] }}</p>
+  <p class="row-acts">{% if live and guest.status == "waitlisted" %}<button class="plain" data-send="/api/events/{{ event.id }}/guests/{{ guest.id }}/admit">Let in</button>{% endif %}
+  {% if live and guest.status in ("waitlisted", "confirmed") %}<button class="link" data-send="/api/events/{{ event.id }}/guests/{{ guest.id }}/remove" data-confirm="Remove for good?" aria-label="Remove {{ guest.name }}">Remove</button>{% endif %}</p>
+</li>
+{% endmacro %}
 {% block title %}{{ event.title }} | {{ settings.app_name }}{% endblock %}
+{% block body_class %}{{ "has-dock" if live }}{% endblock %}
 {% block nav %}<a href="/">All events</a>{% endblock %}
 
 {% block body %}
 <main class="wrap manage">
-  <aside class="flyer paper-{{ event.paper }}">
-    {{ f.flyer_head(event.title, event.neighborhood, event.starts) }}
-    <div class="address">
-      <p class="label">{{ "Address, sent to guests" if event.is_revealed else "Address, only you can see this" }}</p>
-      <p class="told">{{ event.secret_address }}</p>
-      {% if event.entry_instructions %}<p>{{ event.entry_instructions }}</p>{% endif %}
+  <aside>
+    <div class="flyer paper-{{ event.paper }}">
+      {{ f.flyer_head(event.title, event.neighborhood, event.starts) }}
+      <div class="address">
+        <p class="label">{{ "Address, sent to guests" if event.is_revealed else "Address, only you can see this" }}</p>
+        <p class="told">{{ event.secret_address }}</p>
+        {% if event.entry_instructions %}<p>{{ event.entry_instructions }}</p>{% endif %}
+      </div>
     </div>
+    <p class="under-flyer">
+      {% if event.can_edit %}<a href="/events/{{ event.id }}/edit">Edit details</a>{% endif %}
+      {% if event.status != "pending_payment" %}<a href="/events/new?like={{ event.id }}">Run it again</a>{% endif %}
+      {% if event.status in ("live", "pending_payment") %}<button class="link" data-send="/api/events/{{ event.id }}/cancel" data-confirm="{{ 'Cancel and email everyone?' if live else 'Cancel for good?' }}">Cancel event</button>{% endif %}
+    </p>
   </aside>
 
-  <div>
+  <div class="work">
+    <p class="error" role="alert" id="action-error"></p>
+    <p class="note" role="status" id="action-note"></p>
+
     {% if event.status == "pending_payment" %}
     <h2>Ready to go up</h2>
     <p class="lead">Nobody can see this yet. Putting it live opens RSVPs and schedules the address for {{ event.reveals }}.</p>
-    <p class="acts">
-      <button class="button" data-send="/api/events/{{ event.id }}/checkout">Put it live for {{ settings.event_price_cents | money }}{{ " (demo)" if settings.simulated_billing }}</button>
-      <a class="plain" href="/events/{{ event.id }}/edit">Edit</a>
-    </p>
+    <p class="acts"><button class="button" data-send="/api/events/{{ event.id }}/checkout">Put it live for {{ settings.event_price_cents | money }}{{ " (demo)" if settings.simulated_billing }}</button></p>
     {% else %}
+
     <dl class="counts big">
       <div><dd>{{ count.confirmed }}/{{ event.capacity }}</dd><dt>on the list</dt></div>
-      <div><dd>{{ count.waitlisted }}</dd><dt>waiting</dt></div>
+      <div><dd>{{ count.waitlisted }}</dd><dt>{{ "asking" if event.approval else "waiting" }}</dt></div>
       <div><dd>{{ count.checked_in }}</dd><dt>inside</dt></div>
     </dl>
-    {% if event.status == "live" %}
-    <p class="lead">{% if event.is_revealed %}The address is out. New guests get it as soon as they RSVP.{% else %}The address goes out {{ event.reveals }}.{% endif %}</p>
-    <p class="acts">
+    <p class="lead">
+      {% if event.status == "cancelled" %}This event is cancelled. Guests on the list were emailed.
+      {% elif event.status == "completed" %}This one's over. {% if count.confirmed %}{{ count.checked_in }} of {{ count.confirmed }} people on the list came.{% endif %}
+      {% elif event.is_revealed %}The address is out. New guests get it as soon as they're on the list.
+      {% else %}The address goes out {{ event.reveals }}.{% endif %}
+    </p>
+    {% if live %}
+    <p class="acts dock">
       <a class="button" href="/door/{{ event.id }}">Open the door</a>
-      <button class="plain" data-copy="/e/{{ event.slug }}">Copy guest link</button>
+      <button class="plain" data-share="/e/{{ event.slug }}" data-title="{{ event.title }}">Share</button>
+    </p>
+    <p class="acts">
       <a class="plain" href="/e/{{ event.slug }}">See guest page</a>
+      <a class="plain" href="/e/{{ event.slug }}/flyer.png" download="{{ event.slug }}.png" data-share-image>Get the flyer picture</a>
       {% if settings.demo_mode and not event.is_revealed %}<button class="plain" data-send="/api/demo/reveal/{{ event.id }}">Reveal Address Now (Demo)</button>{% endif %}
     </p>
-    {% else %}
-    <p class="lead">{{ "This event is cancelled. Guests on the list were emailed." if event.status == "cancelled" else "This one's over." }}</p>
     {% endif %}
-    {% endif %}
-    <p class="error" role="alert" id="action-error"></p>
-    <p class="note" role="status" id="action-note"></p>
-  </div>
 
-  {% if event.status != "pending_payment" %}
-  <section class="wide">
-    <div class="row-head">
-      <h2>{{ "Guest list" if guests else "No guests yet" }}</h2>
-      {% if event.status == "live" and count.waitlisted %}<button class="plain" data-send="/api/events/{{ event.id }}/waitlist/promote">Let in the next person waiting</button>{% endif %}
+    <section>
+      <div class="row-head">
+        <h2>{{ "Guest list" if guests else "No guests yet" }}</h2>
+        {% if live and count.waitlisted and not event.approval %}<button class="plain" data-send="/api/events/{{ event.id }}/waitlist/promote">Let in the next person waiting</button>{% endif %}
+      </div>
+      {% if live and count.waitlisted and count.confirmed >= event.capacity %}<p class="small">You're full, so letting anyone else in takes you over {{ event.capacity }}. That can make up for no-shows.</p>{% endif %}
+      {% if guests %}
+      {% if guests | length > 8 %}<label class="field"><span class="hush">Find a guest</span><input type="search" data-filter placeholder="Find a guest"></label>{% endif %}
+      <ul class="guests">
+        {% for guest in guests if guest.status == "waitlisted" %}{{ row(guest) }}{% endfor %}
+        {% for guest in guests if guest.status != "waitlisted" %}{{ row(guest) }}{% endfor %}
+      </ul>
+      <p class="small"><a href="/api/events/{{ event.id }}/guests.csv" download>Download the list</a>{% if event.status != "live" %}. Names and emails are deleted 30 days after the event.{% endif %}</p>
+      {% elif live %}<p>Share the flyer and they'll show up here.</p>{% endif %}
+    </section>
+
+    {% if live %}
+    <div class="tools">
+      <section>
+        <h2>Door staff</h2>
+        {% if event.door_key %}
+        <p>This link opens the scanner and nothing else. They won't see the address or anyone's email.</p>
+        <p class="acts"><button class="plain" data-share="/d/{{ event.door_key }}" data-title="Door: {{ event.title }}">Share door link</button><button class="link" data-send="/api/events/{{ event.id }}/door-link" data-confirm="Stop the old link?">Replace it</button></p>
+        {% else %}
+        <p>Let someone else scan passes without giving them your account.</p>
+        <p class="acts"><button class="plain" data-send="/api/events/{{ event.id }}/door-link">Make a door link</button></p>
+        {% endif %}
+      </section>
+      <section>
+        <h2>Message everyone</h2>
+        <form data-post="/api/events/{{ event.id }}/message" novalidate>
+          <label class="field"><span class="hush">Message</span><textarea name="message" required maxlength="500" rows="3" placeholder="Doors pushed to 11. Bring a coat."></textarea></label>
+          <p class="error" role="alert"></p><p class="note" role="status"></p>
+          <p class="acts"><button class="plain">Send to the list</button></p>
+        </form>
+      </section>
     </div>
-    {% if event.status == "live" and count.waitlisted and count.confirmed >= event.capacity %}<p class="small">You're full, so this takes you over {{ event.capacity }}. That suits no-shows.</p>{% endif %}
-    {% if guests %}
-    <table class="log">
-      <thead><tr><th scope="col">Name</th><th scope="col">Email</th><th scope="col">Status</th></tr></thead>
-      <tbody>
-        {% for guest in guests %}
-        <tr><td>{{ guest.name }}</td><td>{{ guest.email }}</td><td>{{ {"confirmed": "On the list", "waitlisted": "Waiting", "checked_in": "Inside", "cancelled": "Can't come"}[guest.status] }}</td></tr>
-        {% endfor %}
-      </tbody>
-    </table>
-    {% else %}<p>Share the guest link and they'll show up here.</p>{% endif %}
-  </section>
-  {% endif %}
+    {% endif %}
 
-  {% if email_preview %}
-  <section class="wide">
-    <h2>What guests were sent</h2>
-    <iframe class="mail" title="Email preview" sandbox srcdoc="{{ email_preview | string | forceescape }}"></iframe>
-  </section>
-  {% endif %}
-
-  {% if event.status in ("live", "pending_payment") %}
-  <section class="wide ending">
-    {% if event.status == "live" and not event.is_revealed %}<a class="plain" href="/events/{{ event.id }}/edit">Edit details</a>{% endif %}
-    <button class="plain" data-send="/api/events/{{ event.id }}/cancel" data-confirm="{{ 'Cancel and email everyone?' if event.status == 'live' else 'Cancel for good?' }}">Cancel event</button>
-  </section>
-  {% endif %}
+    {% if email_preview %}
+    <section>
+      <h2>What guests were sent</h2>
+      <iframe class="mail" title="Email preview" sandbox srcdoc="{{ email_preview | string | forceescape }}"></iframe>
+    </section>
+    {% endif %}
+    {% endif %}
+  </div>
 </main>
 {% endblock %}

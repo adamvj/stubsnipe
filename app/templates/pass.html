@@ -1,43 +1,55 @@
 {% extends "base.html" %}
 {% import "_flyer.html" as f %}
+{% set usable = guest.is_in and event.status in ("live", "completed") %}
 {% block title %}Your pass for {{ event.title }}{% endblock %}
 
 {% block body %}
-<main class="wrap single">
-  <article class="flyer paper-{{ paper }} pass">
+<main class="wrap sheet">
+  <article class="flyer paper-{{ paper }} pass {{ 'split' if usable }}">
     {% if event.status == "cancelled" %}
     <h1 class="title l">{{ event.title }} is cancelled</h1>
     <p class="lead">It was set for {{ event.starts }}. This pass no longer works.</p>
     {% else %}
-    {% if guest.is_in %}
-    <img class="qr" src="/api/pass/{{ guest.qr_token }}/qr.png" width="300" height="300" alt="QR code to show at the door">
-    {% endif %}
-    <h1 class="title {{ f.title_size(guest.name) }}">{{ guest.name }}</h1>
-    <p class="state">{{ {"confirmed": "Confirmed", "checked_in": "Checked in", "waitlisted": "On the waitlist", "cancelled": "Not coming"}[guest.status] }}</p>
-
-    {% if guest.status == "waitlisted" %}<p>It's full right now. If the host gives you a place, your pass will appear here and in your email.</p>
-    {% elif guest.status == "cancelled" %}<p>You gave up your place. You can RSVP again if there's room.</p>
-    {% elif guest.status == "confirmed" %}<p>This lets one person in, once. Keep it to yourself.</p>{% endif %}
-
-    {{ f.flyer_head(event.title, event.neighborhood, event.starts, "h2") }}
-    {% if guest.is_in %}
-    <div class="address">
-      <p class="label">Address</p>
-      {% if address %}
-      <p class="told">{{ address.where }}</p>
-      {% if address.how %}<p>{{ address.how }}</p>{% endif %}
-      {% else %}
-      <p>{{ f.redacted() }}</p>
-      <p data-countdown="{{ event.reveal_at }}" data-reload>Arrives {{ reveals }}</p>
-      {% endif %}
+    <div>
+      {% if usable %}<img class="qr" src="/api/pass/{{ guest.qr_token }}/qr.png" width="300" height="300" alt="QR code to show at the door">{% endif %}
+      <h1 class="title {{ f.title_size(guest.name) }}">{{ guest.name }}</h1>
+      <p class="state">{{ {"confirmed": "Confirmed", "checked_in": "Checked in", "waitlisted": "Waiting for the host" if event.approval else "On the waitlist", "cancelled": "Not coming", "removed": "Not on the list"}[guest.status] }}</p>
+      {% if guest.status == "waitlisted" %}<p>{{ "The host picks who comes." if event.approval else "It's full right now." }} If they give you a place, your pass will appear here and in your email.</p>
+      {% elif guest.status == "cancelled" %}<p>You gave up your place. You can RSVP again if there's room.</p>
+      {% elif guest.status == "removed" %}<p>The host took you off the list. If that's a mistake, ask them.</p>
+      {% elif guest.status == "confirmed" %}<p>This lets one person in, once. Keep it to yourself.</p>{% endif %}
     </div>
-    {% if payment_note %}<p><b>From the host:</b> {{ payment_note | urlize(rel="noopener noreferrer", target="_blank") }}</p>{% endif %}
-    {% endif %}
-    {% if guest.status in ("confirmed", "waitlisted") and event.status == "live" %}
-    <button class="link" data-send="/api/pass/{{ guest.qr_token }}/cancel" data-confirm="Give up your place?">I can't make it</button>
-    {% endif %}
-    <p class="error" role="alert" id="action-error"></p>
+
+    <div>
+      {% if message %}<div class="from-host"><p class="label">From the host</p><p>{{ message }}</p></div>{% endif %}
+      {{ f.flyer_head(event.title, event.neighborhood, event.starts, "h2") }}
+      {% if usable %}
+      <div class="address">
+        <p class="label">Address</p>
+        {% if address %}
+        <p class="told">{{ address.where }}</p>
+        {% if address.how %}<p>{{ address.how }}</p>{% endif %}
+        {% else %}
+        <p>{{ f.redacted() }}</p>
+        <p data-countdown="{{ event.reveal_at }}" data-reload>Arrives {{ reveals }}</p>
+        {% endif %}
+      </div>
+      {% if payment_note %}<p class="cover"><b>Cover:</b> {{ payment_note | urlize(rel="noopener noreferrer", target="_blank") }}</p>{% endif %}
+      {% if event.status == "live" %}
+      <p class="acts">
+        {% if address %}<a class="button dark" href="https://www.google.com/maps/search/?api=1&amp;query={{ address.where | urlencode }}" target="_blank" rel="noopener noreferrer">Open in Maps</a>
+        <button class="plain" data-copy-text="{{ address.where }}">Copy address</button>{% endif %}
+        <a class="plain" href="/api/pass/{{ guest.qr_token }}/event.ics">Add to calendar</a>
+      </p>
+      {% endif %}
+      {% endif %}
+      {% if guest.status in ("confirmed", "waitlisted") and event.status == "live" %}
+      <button class="link" data-send="/api/pass/{{ guest.qr_token }}/cancel" data-confirm="Give up your place?">I can't make it</button>
+      {% endif %}
+      <p class="error" role="alert" id="action-error"></p>
+    </div>
     {% endif %}
   </article>
 </main>
 {% endblock %}
+{% block footer %}{% endblock %}

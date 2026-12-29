@@ -5,6 +5,8 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
+    DDL,
+    Boolean,
     CheckConstraint,
     Column,
     ForeignKey,
@@ -17,12 +19,15 @@ from sqlalchemy import (
     create_engine,
     delete,
     event,
+    false,
     func,
     insert,
+    inspect,
     select,
     update,
 )
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.schema import CreateColumn
 
 from app.models import (
     EVENT_LENGTH,
@@ -73,8 +78,14 @@ events = Table(
     Column("capacity", Integer, CheckConstraint("capacity > 0"), nullable=False),
     Column("payment_note", Text),
     Column("paper", Text, nullable=False),
+    Column("approval", Boolean, nullable=False, server_default=false()),
     Column("status", Text, nullable=False, index=True),
     Column("stripe_session_id", Text),
+    Column("door_key", Text, index=True),
+    Column("message", Text),
+    Column("message_at", Text),
+    Column("changed_at", Text),
+    Column("erased_at", Text),  # when guests' names and emails were deleted
     Column("revealed_at", Text),
     Column("cancelled_at", Text),
     Column("created_at", Text, nullable=False),
@@ -95,6 +106,7 @@ guests = Table(
     Column("pass_sent_at", Text),
     Column("reveal_sent_at", Text),
     Column("cancel_sent_at", Text),
+    Column("message_due_at", Text),  # the other way round: empty once the message is sent
     Column("checked_in_at", Text),
     Column("created_at", Text, nullable=False),
     UniqueConstraint("event_id", "email"),
@@ -109,6 +121,18 @@ class Database:
 
     def init_schema(self) -> None:
         metadata.create_all(self.engine)
+        self._add_missing_columns()
+
+    def _add_missing_columns(self) -> None:
+        """Bring an older database up to date. New columns must be nullable or have a default."""
+        existing = inspect(self.engine)
+        for table in metadata.sorted_tables:
+            present = {column["name"] for column in existing.get_columns(table.name)}
+            for column in table.columns:
+                if column.name not in present:
+                    ddl = CreateColumn(column).compile(self.engine)
+                    with self.engine.begin() as conn:
+                        conn.execute(DDL(f"ALTER TABLE {table.name} ADD COLUMN {ddl}"))
 
     def close(self) -> None:
         self.engine.dispose()
@@ -195,15 +219,90 @@ class Database:
     def events_of(self, account_id: str) -> list[Event]:
         return self._events(events.c.account_id == account_id)
 
-    def edit_event(self, event_id: str, **fields) -> bool:
-        """Only before the reveal. After that, guests already have the old details."""
+    def edit_event(self, event_id: str, *, revealed: bool, notify: bool, **fields) -> bool:
+        """Save changes, and queue an email to confirmed guests if `notify`.
+
+        `revealed` is what the caller based the edit on. If the reveal happened meanwhile,
+        nothing is saved, or an edit could take back an address that has already gone out.
+        """
+        now = iso_utc()
+        if revealed:
+            fields = {name: value for name, value in fields.items() if name != "reveal_at"}
+            fields["changed_at"] = now
+        with self.engine.begin() as conn:
+            saved = conn.execute(
+                update(events)
+                .where(
+                    events.c.id == event_id,
+                    events.c.status.in_(("pending_payment", "live")),
+                    events.c.event_start_at > now,
+                    events.c.reveal_at <= now if revealed else events.c.reveal_at > now,
+                )
+                .values(**fields)
+            )
+            if saved.rowcount and notify:
+                conn.execute(
+                    update(guests)
+                    .where(guests.c.event_id == event_id, guests.c.status == "confirmed")
+                    .values(pass_requested_at=now, pass_sent_at=None, reveal_sent_at=None)
+                )
+            return saved.rowcount == 1
+
+    def set_door_key(self, event_id: str, key: str | None) -> bool:
         return self._update(
-            events,
-            events.c.id == event_id,
-            events.c.status.in_(("pending_payment", "live")),
-            events.c.reveal_at > iso_utc(),
-            **fields,
+            events, events.c.id == event_id, events.c.status == "live", door_key=key
         )
+
+    def event_by_door_key(self, key: str) -> Event | None:
+        found = self._events(events.c.door_key == key)
+        return found[0] if found else None
+
+    def post_message(self, event_id: str, message: str, cooldown: timedelta) -> bool:
+        """Save the host's message and queue it for everyone who has a place right now."""
+        now = datetime.now(UTC)
+        with self.engine.begin() as conn:
+            posted = conn.execute(
+                update(events)
+                .where(
+                    events.c.id == event_id,
+                    events.c.status == "live",
+                    events.c.message_at.is_(None) | (events.c.message_at < iso_utc(now - cooldown)),
+                )
+                .values(message=message, message_at=iso_utc(now))
+            )
+            if posted.rowcount:
+                conn.execute(
+                    update(guests)
+                    .where(guests.c.event_id == event_id, guests.c.status.in_(HAS_A_PLACE))
+                    .values(message_due_at=iso_utc(now))
+                )
+            return posted.rowcount == 1
+
+    def erase_old_guests(self, older_than: timedelta) -> int:
+        """Delete guests' names, emails and passes from past events, keeping the headcount."""
+        with self.engine.begin() as conn:
+            done = conn.execute(
+                update(events)
+                .where(
+                    events.c.status.in_(("completed", "cancelled")),
+                    events.c.event_start_at < iso_utc(datetime.now(UTC) - older_than),
+                    events.c.erased_at.is_(None),
+                )
+                .values(erased_at=iso_utc())
+                .returning(events.c.id)
+            )
+            ids = [row.id for row in done]
+            if ids:
+                conn.execute(
+                    update(guests)
+                    .where(guests.c.event_id.in_(ids))
+                    .values(
+                        name="Deleted guest",
+                        email=guests.c.id + "@erased.invalid",
+                        qr_token="erased-" + guests.c.id,
+                    )
+                )
+            return len(ids)
 
     def set_checkout(self, event_id: str, session_id: str) -> None:
         self._update(events, events.c.id == event_id, stripe_session_id=session_id)
@@ -280,8 +379,9 @@ class Database:
             taken = select(func.count()).where(
                 guests.c.event_id == event_id, guests.c.status.in_(HAS_A_PLACE)
             )
-            capacity = select(events.c.capacity).where(events.c.id == event_id)
-            has_room = conn.execute(taken).scalar() < conn.execute(capacity).scalar()
+            rules = select(events.c.capacity, events.c.approval).where(events.c.id == event_id)
+            capacity, approval = conn.execute(rules).one()
+            has_room = not approval and conn.execute(taken).scalar() < capacity
             now = iso_utc()
             guest = Guest(
                 id=existing["id"] if existing else str(uuid.uuid4()),
@@ -307,16 +407,6 @@ class Database:
             pass_requested_at=iso_utc(),
             pass_sent_at=None,
             reveal_sent_at=None,
-        )
-
-    def tell_guests_again(self, event_id: str) -> None:
-        """Queue fresh pass emails after the date or place changed."""
-        self._update_many(
-            guests,
-            guests.c.event_id == event_id,
-            guests.c.status == "confirmed",
-            pass_requested_at=iso_utc(),
-            pass_sent_at=None,
         )
 
     def guest(self, guest_id: str) -> Guest | None:
@@ -350,6 +440,27 @@ class Database:
             status="cancelled",
         )
 
+    def remove_guest(self, event_id: str, guest_id: str) -> bool:
+        return self._update(
+            guests,
+            guests.c.id == guest_id,
+            guests.c.event_id == event_id,
+            guests.c.status.in_(("confirmed", "waitlisted")),
+            status="removed",
+        )
+
+    def admit(self, event_id: str, guest_id: str) -> bool:
+        """waitlisted -> confirmed, and queue their pass."""
+        return self._update(
+            guests,
+            guests.c.id == guest_id,
+            guests.c.event_id == event_id,
+            guests.c.status == "waitlisted",
+            status="confirmed",
+            pass_requested_at=iso_utc(),
+            pass_sent_at=None,
+        )
+
     def promote_next(self, event_id: str) -> Guest | None:
         """Move whoever has waited longest to confirmed, and queue their pass."""
         while True:
@@ -363,15 +474,9 @@ class Database:
                 guest_id = conn.execute(query).scalar()
             if guest_id is None:
                 return None
-            promoted = self._update(
-                guests,
-                guests.c.id == guest_id,
-                guests.c.status == "waitlisted",
-                status="confirmed",
-                pass_requested_at=iso_utc(),
-                pass_sent_at=None,
-            )
-            if promoted:  # otherwise someone else took this one, so try the next
+            if self.admit(
+                event_id, guest_id
+            ):  # otherwise someone else took this one, so try the next
                 return self.guest(guest_id)
 
     def check_in(self, guest_id: str, event_id: str, scan_id: str | None) -> bool:
@@ -392,9 +497,9 @@ class Database:
 
     # --- email queue -------------------------------------------------------
 
-    def unsent(self, sent_column: str, *where) -> list[tuple[Event, Guest]]:
-        """Guests still owed the email that `sent_column` tracks, with their events."""
-        query = select(guests).join(events).where(guests.c[sent_column].is_(None), *where)
+    def owed(self, *where) -> list[tuple[Event, Guest]]:
+        """Guests owed an email, with their events."""
+        query = select(guests).join(events).where(*where)
         with self.engine.connect() as conn:
             waiting = [Guest(**row) for row in conn.execute(query).mappings()]
         cache = {event_id: self.event(event_id) for event_id in {g.event_id for g in waiting}}
@@ -407,6 +512,14 @@ class Database:
             guests.c.id == guest.id,
             guests.c.pass_requested_at == guest.pass_requested_at,
             **{column: iso_utc() for column in columns},
+        )
+
+    def mark_message_sent(self, guest: Guest) -> None:
+        self._update(
+            guests,
+            guests.c.id == guest.id,
+            guests.c.message_due_at == guest.message_due_at,
+            message_due_at=None,
         )
 
     # --- helpers -----------------------------------------------------------

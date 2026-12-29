@@ -9,9 +9,9 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
-    app_name: str = "StubSnipe"  # shown on every page and email
+    app_name: str = "Latekey"  # shown on every page and email
     demo_mode: bool = True
-    database_url: str = "sqlite:///./stubsnipe.db"
+    database_url: str = "sqlite:///./latekey.db"
     # Public origin of this deployment. Used in Stripe redirects and emails.
     app_base_url: str = "http://localhost:8080"
 
@@ -30,7 +30,7 @@ class Settings(BaseSettings):
 
     resend_api_key: SecretStr | None = None
     # Resend's shared test sender. It only delivers to your own Resend account address.
-    resend_from: str = "StubSnipe <onboarding@resend.dev>"
+    resend_from: str = "Latekey <onboarding@resend.dev>"
 
     @property
     def base_url(self) -> str:
@@ -83,7 +83,7 @@ def configure_logging(settings: Settings) -> None:
     handler.setFormatter(
         RedactingFormatter("%(asctime)s %(levelname)s %(name)s: %(message)s", secrets)
     )
-    logger = logging.getLogger("stubsnipe")
+    logger = logging.getLogger("latekey")
     logger.handlers = [handler]
     logger.setLevel(logging.INFO)
     logger.propagate = False

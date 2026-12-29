@@ -6,11 +6,13 @@ import json
 import re
 import time
 from datetime import UTC, datetime, timedelta
+from io import BytesIO
 from types import SimpleNamespace as Obj
 
 import pytest
 import stripe
 from fastapi.testclient import TestClient
+from PIL import Image
 from pydantic import ValidationError
 
 from app.config import Settings
@@ -225,7 +227,7 @@ def test_the_public_view_lists_its_fields_on_purpose():
     """If this fails, you've changed what strangers can see. Make sure that's intended."""
     assert set(PublicEvent.model_fields) == {
         "slug", "title", "neighborhood", "starts", "event_start_at", "reveal_at", "status",
-        "capacity", "spots_left",
+        "capacity", "spots_left", "approval",
     }  # fmt: skip
 
 
@@ -299,6 +301,11 @@ def test_everything_a_host_can_do_needs_a_session(live):
         ("POST", f"{base}/cancel"),
         ("POST", f"{base}/checkin"),
         ("POST", f"{base}/waitlist/promote"),
+        ("POST", f"{base}/door-link"),
+        ("POST", f"{base}/message"),
+        ("POST", f"{base}/guests/x/admit"),
+        ("POST", f"{base}/guests/x/remove"),
+        ("GET", f"{base}/guests.csv"),
         ("POST", "/api/events"),
     ]:
         assert live.request(method, path, json=details()).status_code == 401, path
@@ -320,8 +327,11 @@ def test_hosts_cannot_reach_each_others_events(live):
         ("POST", f"{base}/cancel"),
         ("POST", f"{base}/waitlist/promote"),
         ("POST", f"{base}/checkin"),
+        ("POST", f"{base}/door-link"),
+        ("POST", f"{base}/message"),
+        ("POST", f"{base}/guests/{guest_of(live, event).id}/remove"),
     ]:
-        body = {**details(), "qr_token": token}
+        body = {**details(), "qr_token": token, "message": "Hi"}
         assert live.request(method, path, json=body).status_code == 404, path
     for page in (f"/events/{event.id}", f"/door/{event.id}"):
         response = live.get(page)
@@ -359,7 +369,7 @@ def test_signing_out_ends_the_session_on_the_server(live):
 
 
 def test_session_cookie_is_protected(tmp_path):
-    with make_client(tmp_path, app_base_url="https://stubsnipe.example") as client:
+    with make_client(tmp_path, app_base_url="https://latekey.example") as client:
         header = client.post("/api/demo/start").headers["set-cookie"].lower()
     assert all(flag in header for flag in ("httponly", "secure", "samesite=lax"))
 
@@ -384,15 +394,135 @@ def test_bad_event_details_name_the_field(live, fields, field):
     assert response.json()["detail"][0]["loc"][-1] == field
 
 
-def test_editing_stops_at_the_reveal(live):
+def test_editing_works_until_the_event_is_cancelled(live):
     sign_in(live)
     event = live_event(live)
     path = f"/api/events/{event.id}"
     assert live.put(path, json=details(title="New Name")).status_code == 200
-    assert live.db.event(event.id).title == "New Name"
     live.db.reveal_now(event.id)
+    assert "already out" in live.get(f"/events/{event.id}/edit").text
+    assert live.put(path, json=details(secret_address="Elsewhere")).status_code == 200
+    assert live.db.event(event.id).secret_address == "Elsewhere"
+    live.post(f"{path}/cancel")
     assert live.put(path, json=details()).status_code == 409
     assert live.get(f"/events/{event.id}/edit").status_code == 303
+
+
+def test_running_an_event_again_copies_only_your_own(live):
+    sign_in(live)
+    event = live_event(live)
+    page = live.get(f"/events/new?like={event.id}").text
+    assert ADDRESS in page
+    sign_in(live, "rival@gmail.com")
+    copied = live.get(f"/events/new?like={event.id}").text
+    assert ADDRESS not in copied
+    assert "Low Ceiling" not in re.sub(r'placeholder="[^"]*"', "", copied)
+
+
+def test_the_host_decides_who_comes(live):
+    sign_in(live)
+    event = live_event(live, approval=True)
+    assert "asked to join" in rsvp(live, event).json()["message"]
+    assert "Ask to join" in live.get(f"/e/{event.slug}").text
+    guest = guest_of(live, event)
+    base = f"/api/events/{event.id}/guests/{guest.id}"
+    assert live.post(f"{base}/admit").status_code == 200
+    assert guest_of(live, event).status == "confirmed"
+    assert live.post(f"{base}/remove").status_code == 200
+    assert live.post(f"{base}/admit").status_code == 409
+    assert rsvp(live, event).status_code == 409
+
+
+def test_a_message_shows_on_passes_but_not_in_public(live):
+    sign_in(live)
+    event = live_event(live, capacity=1)
+    rsvp(live, event)
+    rsvp(live, event, "Sam", "sam@gmail.com")
+    path = f"/api/events/{event.id}/message"
+    assert live.post(path, json={"message": " "}).status_code == 422
+    assert live.post(path, json={"message": "Use the <back> gate"}).status_code == 200
+    assert live.post(path, json={"message": "Again"}).status_code == 409
+    assert "Use the &lt;back&gt; gate" in live.get(f"/pass/{guest_of(live, event).qr_token}").text
+    for path in (
+        f"/pass/{guest_of(live, event, 'sam@gmail.com').qr_token}",
+        f"/e/{event.slug}",
+        f"/api/public/events/{event.slug}",
+    ):
+        assert "gate" not in live.get(path).text
+
+
+# --- door staff ------------------------------------------------------------
+
+
+def test_the_door_link_checks_passes_and_shows_nothing_else(live):
+    sign_in(live)
+    event = live_event(live)
+    rsvp(live, event)
+    live.db.reveal_now(event.id)
+    live.post(f"/api/events/{event.id}/door-link")
+    key = live.db.event(event.id).door_key
+    live.cookies.clear()
+
+    token = guest_of(live, event).qr_token
+    for path in (f"/d/{key}", f"/api/door/{key}/door"):
+        text = live.get(path).text
+        assert "Maya Chen" in text
+        assert_no_secrets(text)
+        assert token not in text
+    scan = live.post(f"/api/door/{key}/checkin", json={"qr_token": token}).json()
+    assert scan["result"] == "valid"
+    assert live.get(f"/api/events/{event.id}/door").status_code == 401
+
+
+def test_replacing_the_door_link_stops_the_old_one(live):
+    sign_in(live)
+    event = live_event(live)
+    assert live.get("/d/None").status_code == 404
+    live.post(f"/api/events/{event.id}/door-link")
+    old = live.db.event(event.id).door_key
+    live.post(f"/api/events/{event.id}/door-link")
+    live.cookies.clear()
+    assert live.get(f"/d/{old}").status_code == 404
+    assert live.post(f"/api/door/{old}/checkin", json={}).status_code == 404
+
+
+# --- flyers, calendar and export -------------------------------------------
+
+
+@pytest.mark.parametrize(("shape", "size"), [("story", (1080, 1920)), ("link", (1200, 630))])
+@pytest.mark.parametrize("title", ["Low Ceiling", "\U0001f525", "W" * 120, "a b " * 30])
+def test_flyer_pictures_are_the_right_size_whatever_the_title(demo, shape, size, title):
+    demo.post("/api/demo/start")
+    event = live_event(demo, title=title)
+    response = demo.get(f"/e/{event.slug}/flyer.png?shape={shape}")
+    assert Image.open(BytesIO(response.content)).size == size
+    assert demo.get(f"/e/{event.slug}/flyer.png?shape=huge").status_code == 422
+
+
+def test_the_calendar_file_gets_the_address_only_after_the_reveal(live):
+    sign_in(live)
+    event = live_event(live, capacity=1, title="Loud, late; fun")
+    rsvp(live, event)
+    rsvp(live, event, "Sam", "sam@gmail.com")
+    path = f"/api/pass/{guest_of(live, event).qr_token}/event.ics"
+    early = live.get(path).text
+    assert "LOCATION:East Austin" in early
+    assert "SUMMARY:Loud\\, late\\; fun" in early
+    assert ADDRESS not in early
+    live.db.reveal_now(event.id)
+    assert ADDRESS in live.get(path).text
+    waiting = guest_of(live, event, "sam@gmail.com").qr_token
+    assert live.get(f"/api/pass/{waiting}/event.ics").status_code == 404
+
+
+def test_the_guest_list_downloads_for_its_host_only(live):
+    sign_in(live)
+    event = live_event(live)
+    rsvp(live, event)
+    path = f"/api/events/{event.id}/guests.csv"
+    assert "Maya Chen,maya@gmail.com,confirmed" in live.get(path).text
+    sign_in(live, "rival@gmail.com")
+    assert live.get(path).status_code == 404
 
 
 # --- paying ----------------------------------------------------------------
@@ -493,6 +623,21 @@ def test_stripe_trouble_is_explained(live, monkeypatch):
 # --- guards ----------------------------------------------------------------
 
 
+def test_rsvps_from_one_connection_are_limited(live):
+    sign_in(live)
+    event = live_event(live, capacity=100)
+    path = f"/api/public/events/{event.slug}/rsvp"
+
+    def attempt(i, address):
+        # The first address is whatever the visitor claims. Cloud Run adds the real one last.
+        headers = {"X-Forwarded-For": f"10.0.0.{i}, {address}"}
+        body = {"name": "Bot", "email": f"bot{i}@gmail.com"}
+        return live.post(path, json=body, headers=headers).status_code
+
+    assert [attempt(i, "203.0.113.5") for i in range(21)] == [200] * 20 + [429]
+    assert attempt(50, "203.0.113.6") == 200
+
+
 def test_demo_only_routes_are_closed_outside_demo_mode(live):
     assert live.post("/api/demo/start").status_code == 404
     sign_in(live)
@@ -551,7 +696,7 @@ def test_the_job_runs_in_the_background(tmp_path, monkeypatch):
 
 
 def test_every_page_renders_and_loads_nothing_from_other_sites(demo):
-    pages = ["/", "/sign-in", "/e/nothing"]
+    pages = ["/", "/sign-in", "/e/nothing", "/privacy"]
     found = [demo.get(path).text for path in pages]
     event_page = demo.post("/api/demo/start").json()["redirect_url"]
     event = demo.db.event(event_page.rsplit("/", 1)[1])
@@ -573,7 +718,7 @@ def test_app_name_is_one_setting(tmp_path):
         page = client.get("/").text
         page += client.get(client.post("/api/demo/start").json()["redirect_url"]).text
     assert "DoorDrop" in page
-    assert "StubSnipe" not in page
+    assert "Latekey" not in page
 
 
 def test_money():
