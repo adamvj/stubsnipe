@@ -51,22 +51,30 @@ class Notifier:
         rules = f"Your rules: {', '.join(watch.rules.labels)}." if watch.rules.labels else ""
         return f"""\
 <!doctype html>
-<html lang="en"><body style="margin:0;background:#0B0B0F">
-<div style="background:#0B0B0F;color:#ffffff;padding:32px;font-family:Helvetica,Arial,sans-serif">
-  <div style="max-width:480px;margin:0 auto">
-    <p style="margin:0 0 24px;font-weight:700">{escape(self._settings.app_name)}</p>
-    <h1 style="margin:0;font-size:22px">{escape(watch.route)}, {escape(watch.dates)}</h1>
-    <p style="margin:20px 0 4px;font-size:48px;font-weight:700;color:#10B981">\
+<html lang="en"><body style="margin:0;background:#BFE0F2">
+<div style="background:#BFE0F2;color:#1B1464;padding:28px 16px;\
+font-family:Helvetica,Arial,sans-serif">
+  <div style="max-width:520px;margin:0 auto;background:#ffffff">
+    <div style="height:9px;background:#D6246E"></div>
+    <div style="height:9px;background:#FF6A2B"></div>
+    <div style="height:9px;background:#FFB400"></div>
+    <div style="padding:28px">
+      <p style="margin:0 0 20px;font-weight:700">{escape(self._settings.app_name)}</p>
+      <h1 style="margin:0;font-size:24px;line-height:1.25">{escape(watch.route)}, \
+{escape(watch.dates)}</h1>
+      <p style="margin:14px 0 2px;font-size:52px;line-height:1.1;font-weight:800">\
 ${watch.last_seen_price:,.2f}</p>
-    <p style="margin:0 0 16px;color:#a1a1aa">Total for one adult. Your limit was \
+      <p style="margin:0 0 18px;color:#514B8A">Total for one adult. Your limit was \
 ${watch.max_price:,.2f}.</p>
-    <p style="margin:0 0 8px;line-height:1.5">{escape(watch.matched_flight_summary or "")}</p>
-    <p style="margin:0 0 24px;color:#a1a1aa">{escape(rules)}</p>
-    <a href="{escape(link)}" style="display:inline-block;background:#10B981;color:#0B0B0F;\
-padding:14px 22px;font-weight:700;text-decoration:none;border-radius:6px">{label}</a>
-    <p style="margin:24px 0 0;font-size:13px;color:#a1a1aa">Fares change quickly, so this one may \
-already be gone. Check the price and bag allowance with the airline before you pay. This watch \
-is finished and won't email you again.</p>
+      <p style="margin:0 0 8px;line-height:1.5;font-weight:700">\
+{escape(watch.matched_flight_summary or "")}</p>
+      <p style="margin:0 0 24px;color:#514B8A">{escape(rules)}</p>
+      <a href="{escape(link)}" style="display:inline-block;background:#FF6A2B;color:#1B1464;\
+padding:14px 26px;font-weight:700;text-decoration:none;border-radius:99px">{label}</a>
+      <p style="margin:24px 0 0;font-size:13px;line-height:1.5;color:#514B8A">Fares change \
+quickly, so this one may already be gone. Check the price and bag allowance with the airline \
+before you pay. This watch is finished and won't email you again.</p>
+    </div>
   </div>
 </div>
 </body></html>"""

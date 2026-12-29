@@ -1,5 +1,6 @@
 """FastAPI app: wiring, scheduler lifespan, HTML pages, JSON API and the Stripe webhook."""
 
+import hashlib
 import hmac
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -12,6 +13,7 @@ from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from app.config import Settings, configure_logging
@@ -23,7 +25,6 @@ from app.models import (
     Watch,
     WatchCreate,
     WatchDetail,
-    trip_dates,
 )
 from app.notifier import Notifier
 from app.payments import InvalidWebhook, Payments, PaymentsUnavailable
@@ -33,12 +34,14 @@ from app.providers.base import (
     ProviderError,
     RouteNotFound,
     cheapest_match,
+    clock,
     hour_label,
 )
 from app.providers.mock import DEMO_ROUTES, MockProvider
 from app.watcher import Watcher
 
-templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
+APP_DIR = Path(__file__).parent
+templates = Jinja2Templates(directory=APP_DIR / "templates")
 router = APIRouter()
 
 
@@ -95,6 +98,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.services = services
     app.include_router(router)
+    app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
     return app
 
 
@@ -302,62 +306,57 @@ def _render_index(
 
 
 def _presets(provider: FlightProvider | None) -> list[dict]:
-    """The clickable example routes. Demo mode only."""
-    if not isinstance(provider, MockProvider):
-        return []
+    """The example routes behind the landing page's windows. Always simulated flights."""
+    mock = provider if isinstance(provider, MockProvider) else MockProvider()
     presets = []
     for route in DEMO_ROUTES:
         query = route.preset(datetime.now(UTC).date())
-        history = provider.history(query, route.rules)
-        price = cheapest_match(provider.search(query), route.rules).lowest_price
+        offers = sorted(mock.search(query), key=lambda offer: offer.legs[0].departs_at)
+        best = cheapest_match(offers, route.rules).lowest_price
         presets.append(
             {
-                "route": f"{route.origin} to {route.destination}",
                 "cities": route.cities,
-                "dates": trip_dates(query),
-                "rules": route.rules.labels,
-                "price": price,
-                "chart": chart(history),
-                "form": {
-                    **asdict(query),
-                    **asdict(route.rules),
-                    "max_price": round(price * 0.82),
-                },
+                "flights": [
+                    {
+                        "price": offer.price,
+                        "time": clock(offer.legs[0].departs_at),
+                        "minutes": offer.legs[0].departs_at.hour * 60
+                        + offer.legs[0].departs_at.minute,
+                        "stops": max(leg.stops for leg in offer.legs),
+                        "carry_on": offer.carry_on,
+                    }
+                    for offer in offers
+                ],
+                "form": {**asdict(query), **asdict(route.rules), "max_price": round(best * 0.82)},
             }
         )
     return presets
 
 
-def chart(prices: list[float | None], target: float | None = None) -> dict | None:
-    """Geometry for a step chart in a 100x100 viewBox. Unknown prices leave a gap."""
+def chart(prices: list[float | None], limit: float) -> dict | None:
+    """Geometry for the flight path, in a 100x100 viewBox. Unknown prices leave a gap."""
     known = [p for p in prices if p is not None]
     if not known:
         return None
-    bounds = known if target is None else [*known, target]
-    low, high = min(bounds), max(bounds)
-    pad = (high - low) * 0.15 or 1
+    low, high = min(*known, limit), max(*known, limit)
+    span = (high - low) or high * 0.1
+    # Extra room at the bottom keeps the "within your limit" strip visible.
+    top, bottom = high + 0.35 * span, low - 0.5 * span
 
     def y(price: float) -> float:
-        return round(100 * (high + pad - price) / (high - low + 2 * pad), 2)
+        return round(100 * (top - price) / (top - bottom), 2)
 
     if len(prices) == 1:
         prices = prices * 2  # one reading still deserves a visible line
-    path, x, end, drawing = [], 0.0, (0.0, 0.0), False
+    path, end, drawing = [], (0.0, 0.0), False
     for i, price in enumerate(prices):
-        x = round(100 * i / (len(prices) - 1), 2)
         if price is None:
-            if drawing:
-                path.append(f"H{x}")
             drawing = False
             continue
-        path.append(f"H{x}V{y(price)}" if drawing else f"M{x} {y(price)}")
-        end, drawing = (x, y(price)), True
-    return {
-        "path": "".join(path),
-        "end_x": end[0],
-        "end_y": end[1],
-        "target_y": None if target is None else y(target),
-    }
+        end = (round(100 * i / (len(prices) - 1), 2), y(price))
+        path.append(f"{'L' if drawing else 'M'}{end[0]} {end[1]}")
+        drawing = True
+    return {"path": "".join(path), "end_x": end[0], "end_y": end[1], "target_y": y(limit)}
 
 
 def money(value: float | None) -> str:
@@ -378,6 +377,13 @@ def utc_label(value: str) -> str:
     return datetime.fromisoformat(value).strftime("%b %d, %H:%M:%S UTC")
 
 
+def asset(name: str) -> str:
+    """URL of a static file, stamped with its contents so a new deploy is never cached stale."""
+    digest = hashlib.sha256((APP_DIR / "static" / name).read_bytes()).hexdigest()[:10]
+    return f"/static/{name}?v={digest}"
+
+
+templates.env.globals["asset"] = asset
 templates.env.filters["money"] = money
 templates.env.filters["utc_label"] = utc_label
 templates.env.filters["hour_label"] = hour_label

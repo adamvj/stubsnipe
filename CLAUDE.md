@@ -24,4 +24,14 @@ Use `python -m` inside `.venv`. Without `--reload-dir app`, the reloader also wa
 - **Keep secrets out of logs and errors.** Never log a provider URL or header.
 - **The product name comes from `APP_NAME`.** Don't write it into templates or emails.
 
+## The look
+
+The site is painted like a 1970s airliner: white fuselage, magenta, tangerine and marigold stripes, indigo text, sky blue behind.
+
+- On the landing page each window is a flight. A broken rule pulls its shade down and says why.
+- On the watch page, price is altitude. The plane comes down as the price falls, and the marigold strip is everything within the customer's limit.
+- Shrikhand is for headings, prices and buttons. Schibsted Grotesk is for everything else.
+- Colors live at the top of `static/site.css`. The alert email in `notifier.py` repeats them, because email can't use a stylesheet.
+- `home.js` copies the rules in `providers/base.py` for display. Change both together.
+
 Run the tests before committing. Add one for any change to matching, triggering, payment or alert delivery.

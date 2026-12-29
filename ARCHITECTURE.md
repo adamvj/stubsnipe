@@ -51,6 +51,7 @@ In demo mode the mock provider replaces the flight source, `/demo/checkout/{id}`
 | `db.py` | Schema and every query, including the state transitions |
 | `payments.py` | Checkout sessions and webhook verification |
 | `notifier.py` | Alert content and sending |
+| `templates/`, `static/` | Pages, styles, scripts and fonts |
 | `providers/base.py` | The provider contract and the rule matching |
 | `providers/mock.py`, `providers/duffel.py` | One adapter per flight source |
 
@@ -114,6 +115,15 @@ The retry window sits just inside the 24 hours that Resend remembers idempotency
 
 **Email or SMS.** A text is faster to notice. In the US, app-to-person texting from ordinary numbers requires A2P 10DLC brand and campaign registration, plus opt-out handling. Email needs one verified domain.
 
-**Server-rendered pages with Tailwind's browser build.** No Node toolchain and one container. The cost is styling compiled in the browser on each load. A build step producing a static stylesheet would be the first front-end improvement.
+**Hand-written CSS or a framework.** Pages are Jinja templates with one stylesheet and two small scripts, all served from `app/static`. There is no build step, and no page loads code, styles or fonts from another site, which matters on a page that leads to payment. File URLs carry a content hash, so a deploy never shows a stale stylesheet.
 
-**Known limits.** There is no rate limiting on watch creation, no accounts (the watch link's random id is the only access control), no refunds, and no expiry when an event has passed.
+**Rules in two languages.** The landing page applies a visitor's rules to example flights in the browser, so the window shades respond instantly. That repeats `FlightRules.allow` in `home.js`. It is display only: the server decides every real match.
+
+## Known limits
+
+- Watch creation has no rate limiting.
+- There are no accounts. A watch link's random id is its only access control.
+- Refunds are made in the Stripe dashboard and don't cancel the watch.
+- A fare rule can only check what the provider reports. There is no separate "basic economy" filter, and some basic fares do include a carry-on.
+- Searches are for one adult in economy.
+- The tables have no migrations. A schema change needs one before it reaches a database with paid watches.

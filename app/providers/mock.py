@@ -2,7 +2,7 @@
 
 Each route always has five flights, and the cheapest ones break common rules (a connection,
 no carry-on, a very early departure). That makes the demo show the filter doing its job.
-Prices are a pure function of (route, time), so past prices can be recomputed for charts.
+Prices are a pure function of (route, time), so nothing needs storing.
 """
 
 import math
@@ -19,7 +19,6 @@ from app.providers.base import (
     Leg,
     Offer,
     RouteNotFound,
-    cheapest_match,
 )
 
 TICK_SECONDS = 60
@@ -105,16 +104,6 @@ class MockProvider(FlightProvider):
         )
         flight = DemoFlight(1, 0, True, hour, 0, 1776)
         self._forced[query] = self._offer(self._route(query), query, flight, price)
-
-    def history(
-        self, query: FlightQuery, rules: FlightRules, points: int = 48, step_seconds: int = 1800
-    ) -> list[float | None]:
-        """Simulated lowest matching price up to now, oldest first."""
-        now = self._clock()
-        return [
-            cheapest_match(self._offers_at(query, now - i * step_seconds), rules).lowest_price
-            for i in reversed(range(points))
-        ]
 
     def _route(self, query: FlightQuery) -> DemoRoute:
         route = self._routes.get((query.origin, query.destination))

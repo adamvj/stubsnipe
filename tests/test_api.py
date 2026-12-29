@@ -2,7 +2,6 @@
 
 import hashlib
 import hmac
-import html
 import json
 import re
 import time
@@ -141,10 +140,15 @@ def test_health(demo):
     assert demo.get("/health").json() == {"status": "ok", "demo_mode": True}
 
 
+def landing_presets(client):
+    pattern = r'<script id="presets" type="application/json">(.+?)</script>'
+    return json.loads(re.search(pattern, client.get("/").text, re.S).group(1))
+
+
 def test_landing_page_presets_are_valid_watches(demo):
     page = demo.get("/").text
     assert all(route.cities in page for route in DEMO_ROUTES)
-    presets = [json.loads(html.unescape(p)) for p in re.findall(r'data-preset="([^"]+)"', page)]
+    presets = [preset["form"] for preset in landing_presets(demo)]
     assert len(presets) == 3
     for preset in presets:
         watch_id = new_watch(demo, **preset).json()["watch_id"]
@@ -427,6 +431,35 @@ def test_interval_label(seconds, text):
 
 
 def test_chart_leaves_a_gap_for_unknown_prices():
-    assert chart([None]) is None
-    assert chart([10, None, 12])["path"].count("M") == 2
-    assert chart([10], target=5)["target_y"] > chart([10], target=5)["end_y"]
+    assert chart([None], 5) is None
+    assert chart([10, None, 12], 5)["path"].count("M") == 2
+
+
+@pytest.mark.parametrize("prices", [[10], [10, 9], [500, 12]])
+def test_chart_is_above_the_limit_line_until_the_price_is_within_it(prices):
+    over, within = chart(prices, 5), chart([*prices, 4], 5)
+    assert over["end_y"] < over["target_y"] < 90  # SVG y grows downward
+    assert within["end_y"] > within["target_y"]
+
+
+def test_static_files_are_served_and_versioned(demo):
+    page = demo.get("/").text
+    urls = re.findall(r'(?:href|src)="(/static/[^"]+)"', page)
+    assert any("site.css?v=" in url for url in urls)
+    for url in urls:
+        assert demo.get(url).status_code == 200
+
+
+def test_pages_load_nothing_from_other_sites(demo):
+    created = new_watch(demo).json()
+    demo.get(created["checkout_url"])
+    demo.post(f"/api/demo/drop-price/{created['watch_id']}")
+    for path in ("/", f"/watch/{created['watch_id']}"):
+        page = demo.get(path).text
+        assert not re.findall(r'<(?:script|link|img)[^>]+(?:src|href)="https?:', page)
+
+
+def test_paying_customers_start_with_an_empty_form(live):
+    page = live.get("/").text
+    assert 'data-prefill="no"' in page
+    assert "simulated flights, not live fares" in page

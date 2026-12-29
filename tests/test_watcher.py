@@ -360,15 +360,19 @@ def test_watch_ends_after_departure_and_stops_searching(db, provider, watcher):
 
 @pytest.mark.parametrize("route", DEMO_ROUTES)
 def test_demo_prices_move_and_cheaper_flights_break_the_rules(route):
-    mock = MockProvider(clock=lambda: 1_800_000_000)
+    now = 1_800_000_000
+    mock = MockProvider(clock=lambda: now)
     query = route.preset(datetime.now(UTC).date())
-    history = mock.history(query, route.rules, points=500)
-    offers = mock.search(query)
+    matching = []
+    for _ in range(500):
+        offers = mock.search(query)
+        best = cheapest_match(offers, route.rules).lowest_price
+        assert cheapest_match(offers, FlightRules()).lowest_price < best
+        matching.append(best)
+        now += 1800
 
-    assert len(set(history)) > 5
-    assert max(history) / min(history) < 1.25
-    assert cheapest_match(offers, route.rules).lowest_price == history[-1]
-    assert cheapest_match(offers, FlightRules()).lowest_price < history[-1]
+    assert len(set(matching)) > 5
+    assert max(matching) / min(matching) < 1.25
 
 
 @pytest.mark.parametrize(

@@ -1,216 +1,125 @@
-{%- set price_hit = watch.status == "triggered" -%}
-{%- set confirming = watch.status == "pending_payment" and request.query_params.get("activated") -%}
-<!doctype html>
-<html lang="en">
-<head>
-  <title>{{ watch.route }} | {{ settings.app_name }}</title>
-  <meta name="robots" content="noindex">
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="color-scheme" content="dark">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2310B981' d='M2 7h28v6a3 3 0 0 0 0 6v6H2v-6a3 3 0 0 0 0-6z'/%3E%3C/svg%3E">
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
-  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.5/dist/index.global.js" integrity="sha384-t+qLIxS5zM/KF99/doWY+dxTsavdvgayaZt8A9ntLsUjEkiXzYl5M3Ij8zVFPL9j" crossorigin="anonymous"></script>
-  <style type="text/tailwindcss">
-    @theme {
-      --color-ink: #0B0B0F;
-      --color-panel: #15151C;
-      --color-line: #2A2A35;
-      --color-mute: #A1A1AE;
-      --color-mint: #10B981;
-      --font-sans: Archivo, "Helvetica Neue", Arial, sans-serif;
-    }
-    @layer base {
-      body { @apply bg-ink text-white font-sans antialiased; }
-      :focus-visible { @apply outline-2 outline-offset-2 outline-mint; }
-    }
-    @utility wide { font-stretch: 125%; }
-  </style>
-  <style>
-    body { background: #0B0B0F; color: #fff }
-    /* The ticket: two half-circle notches cut where the stub tears off. */
-    .ticket { --stub: 17rem; --r: 11px;
-      mask: radial-gradient(circle var(--r) at calc(100% - var(--stub)) 0, #0000 98%, #000) top / 100% 51% no-repeat,
-            radial-gradient(circle var(--r) at calc(100% - var(--stub)) 100%, #0000 98%, #000) bottom / 100% 51% no-repeat }
-    @media (max-width: 767px) { .ticket { --stub-h: 15.5rem;
-      mask: radial-gradient(circle var(--r) at 0 calc(100% - var(--stub-h)), #0000 98%, #000) left / 51% 100% no-repeat,
-            radial-gradient(circle var(--r) at 100% calc(100% - var(--stub-h)), #0000 98%, #000) right / 51% 100% no-repeat } }
-  </style>
-</head>
-<body>
-  <div class="mx-auto max-w-5xl px-5 pb-16 sm:px-8">
-    <header class="flex items-center justify-between gap-4 py-6">
-      <a href="/" class="wide text-lg font-extrabold">{{ settings.app_name }}</a>
-      <a href="/" class="text-sm text-mute hover:text-white">New watch</a>
-    </header>
+{% extends "base.html" %}
+{% import "plane.html" as art %}
+{% set price_hit = watch.status == "triggered" %}
+{% set confirming = watch.status == "pending_payment" and request.query_params.get("activated") %}
 
-    <main id="live" data-status="{{ watch.status }}" class="pt-6">
-      <p class="flex items-center gap-2 text-sm font-semibold {{ 'text-mint' if watch.status in ('active', 'triggered') else 'text-amber-300' }}">
-        <span aria-hidden="true" class="size-2 rounded-full bg-current"></span>
-        {% if price_hit %}Triggered
-        {% elif watch.status == "active" %}Active
-        {% elif watch.status == "cancelled" %}Cancelled
-        {% elif watch.status == "expired" %}Ended without a match
-        {% elif confirming %}Confirming your payment
-        {% else %}Waiting for payment{% endif %}
+{% block title %}{{ watch.route }} | {{ settings.app_name }}{% endblock %}
+{% block meta %}<meta name="robots" content="noindex">{% endblock %}
+{% block corner %}<a href="/">New watch</a>{% endblock %}
+
+{% block body %}
+<main id="live" data-status="{{ watch.status }}" data-version="{{ watch.status }}/{{ watch.last_checked_at }}/{{ watch.notified_at }}/{{ snapshots | length }}">
+  <div class="wrap trip">
+    <p class="state">
+      {%- if price_hit %}Found one
+      {%- elif watch.status == "active" %}Watching
+      {%- elif watch.status == "cancelled" %}Cancelled
+      {%- elif watch.status == "expired" %}Ended without a match
+      {%- elif confirming %}Confirming your payment
+      {%- else %}Waiting for payment{% endif -%}
+    </p>
+    <h1>{{ watch.route }}</h1>
+    <ul class="facts">
+      <li>{{ watch.dates }}</li>
+      {% for rule in watch.rules.labels %}<li>{{ rule }}</li>{% endfor %}
+    </ul>
+  </div>
+
+  <figure class="flightpath" style="--limit: {{ chart.target_y if chart else 74 }}%">
+    <figcaption class="hush">
+      {% if chart %}Cheapest flight that fits your rules at each check. Now {{ price_now | money }}, and your limit is {{ watch.max_price | money }}.
+      {% else %}No matching price yet. Your limit is {{ watch.max_price | money }}.{% endif %}
+    </figcaption>
+    <div class="zone" aria-hidden="true"><p class="wrap">{{ watch.max_price | money }} or less gets you an email</p></div>
+    {% if chart %}
+    <div class="plot" aria-hidden="true">
+      {% for color, shift in [("#D6246E", -7), ("#FF6A2B", 0), ("#FFB400", 7)] %}
+      <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="translate: 0 {{ shift }}px"><path d="{{ chart.path }}" stroke="{{ color }}"/></svg>
+      {% endfor %}
+      {{ art.plane('class="plane" style="left: %s%%; top: %s%%"' | format(chart.end_x, chart.end_y)) }}
+      <p class="tag{{ ' long' if price_now is not none and price_now | money | length > 7 }}" style="left: {{ chart.end_x }}%; top: {{ chart.end_y }}%">
+        <b>{{ (price_now | money) if price_now is not none else "No match" }}</b>
+        <span>{% if price_hit %}Under your limit{% elif price_now is none %}right now{% else %}cheapest that fits{% endif %}</span>
       </p>
-      <h1 class="wide mt-2 text-3xl leading-tight font-extrabold tracking-tight text-balance sm:text-5xl">{{ watch.route }}</h1>
-      <p class="mt-2 text-lg text-mute">{{ watch.dates }}</p>
-      {% if watch.rules.labels %}
-      <ul class="mt-4 flex flex-wrap gap-x-6 gap-y-1.5">
-        {% for rule in watch.rules.labels %}
-        <li class="flex items-center gap-2"><svg viewBox="0 0 16 16" aria-hidden="true" class="size-4 text-mint"><path d="M3 8.5l3.2 3.2L13 5" fill="none" stroke="currentColor" stroke-width="2"/></svg>{{ rule }}</li>
+    </div>
+    {% else %}
+    <div class="nothing"><div class="wrap">
+      {% if watch.status == "pending_payment" %}<p class="display">{{ "One moment while your payment clears." if confirming else "Ready when you are." }}</p>
+      {% elif snapshots %}<p class="display">No match yet, and that's fine.</p><p>Flights are on sale, but none fit your rules. We'll keep looking.</p>
+      {% else %}<p class="display">Taking the first look now.</p>{% endif %}
+    </div></div>
+    {% endif %}
+  </figure>
+
+  <div class="cabin">
+    <div class="wrap">
+      <div class="stripes" aria-hidden="true"></div>
+      {% if watch.matched_flight_summary %}
+      <h2>{{ "Your flight" if price_hit else "The one to beat" if price_now is not none else "The last one that fit" }}</h2>
+      <ul class="legs">
+        {% for leg in watch.matched_flight_summary.split(". Return: ") %}
+        <li>{% if loop.index == 2 %}Return: {% endif %}{{ leg }}</li>
         {% endfor %}
       </ul>
       {% endif %}
 
-      <section class="ticket mt-8 grid rounded-xl bg-panel md:grid-cols-[1fr_17rem]" aria-label="Price against your limit">
-        <div class="flex min-h-72 flex-col p-6">
-          <h2 class="text-sm text-mute">Cheapest flight that fits your rules, at each check</h2>
-          {% if chart %}
-          <div class="relative mt-4 flex-1">
-            <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="absolute inset-0 size-full overflow-visible" role="img"
-                 aria-label="Latest matching price {{ price_now | money }}, your limit {{ watch.max_price | money }}">
-              <line x1="0" x2="100" y1="{{ chart.target_y }}" y2="{{ chart.target_y }}" stroke="#A1A1AE" stroke-width="1" stroke-dasharray="5 5" vector-effect="non-scaling-stroke"/>
-              <path d="{{ chart.path }}" fill="none" stroke="#10B981" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
-            </svg>
-            <span aria-hidden="true" class="absolute size-2.5 -translate-1/2 rounded-full bg-mint" style="left: {{ chart.end_x }}%; top: {{ chart.end_y }}%"></span>
-            <span aria-hidden="true" class="absolute left-0 {{ 'mt-1.5' if chart.target_y < 50 else '-mt-6' }} bg-panel pr-2 text-sm text-mute tabular-nums" style="top: {{ chart.target_y }}%">Your limit {{ watch.max_price | money }}</span>
-          </div>
-          {% else %}
-          <p class="my-auto max-w-[36ch] text-mute">
-            {% if watch.status == "pending_payment" %}Price checks start once the watch is activated.
-            {% elif snapshots %}No flight fits your rules yet. We'll keep checking.
-            {% else %}The first price check is on its way.{% endif %}
-          </p>
-          {% endif %}
-        </div>
-
-        <div class="flex h-62 flex-col justify-center border-dashed p-6 max-md:border-t-2 md:h-auto md:border-l-2 {{ 'border-ink/40 bg-mint text-ink' if price_hit else 'border-line' }}">
-          <p class="text-sm {{ '' if price_hit else 'text-mute' }}">{{ "Found at" if price_hit else "Cheapest match now" }}</p>
-          {% set price = (price_now | money) if price_now is not none else "No match" %}
-          <p class="wide {{ 'text-5xl' if price | length <= 6 else 'text-3xl' }} font-extrabold tracking-tight tabular-nums">{{ price }}</p>
-          <p class="mt-4 text-sm {{ '' if price_hit else 'text-mute' }}">Your limit</p>
-          <p class="text-2xl font-bold tabular-nums">{{ watch.max_price | money }}</p>
-          {% if price_now is not none and not price_hit and price_now > watch.max_price %}
-          <p class="mt-1 text-sm text-mute">{{ (price_now - watch.max_price) | round(2) | money }} to go</p>
-          {% endif %}
-        </div>
-      </section>
-
-      {% if watch.matched_flight_summary %}
-      <p class="mt-5 max-w-[70ch]"><span class="text-mute">{{ "The flight:" if price_hit else "Current match:" if price_now is not none else "Last match:" }}</span> {{ watch.matched_flight_summary }}</p>
-      {% endif %}
-
-      <div class="mt-6 flex flex-wrap items-center gap-x-5 gap-y-3">
+      <div class="act">
         {% if watch.status == "pending_payment" and not confirming %}
-        <button data-post="/api/watches/{{ watch.id }}/checkout" class="cursor-pointer rounded-md bg-mint px-5 py-3 font-bold text-ink hover:bg-emerald-400 disabled:opacity-60">
-          Activate Watch ({{ (settings.watch_price_cents / 100) | money }})
-        </button>
-        <p class="text-mute">{{ "Checkout was cancelled and you weren't charged." if request.query_params.get("cancelled") else "This watch isn't running yet." }}</p>
+        <button class="button" data-post="/api/watches/{{ watch.id }}/checkout">Activate watch for {{ (settings.watch_price_cents / 100) | money }}</button>
+        <p>{{ "Checkout was cancelled and you weren't charged." if request.query_params.get("cancelled") else "This watch isn't running yet." }}</p>
         {% elif confirming %}
-        <p class="text-mute">This page updates by itself, usually within a few seconds.</p>
+        <p>This page updates by itself, usually within a few seconds.</p>
         {% elif can_simulate %}
-        <button data-post="/api/demo/drop-price/{{ watch.id }}" class="cursor-pointer rounded-md bg-mint px-5 py-3 font-bold text-ink hover:bg-emerald-400 disabled:opacity-60">
-          Simulate Price Drop
-        </button>
-        <p class="text-mute">Adds one flight that fits your rules under your limit, then runs a real check.</p>
+        <button class="button" data-post="/api/demo/drop-price/{{ watch.id }}">Simulate Price Drop</button>
+        <p>Adds one flight that fits your rules, under your limit, then runs a real check.</p>
         {% elif price_hit and watch.booking_url %}
-        <a href="{{ watch.booking_url }}" rel="noopener noreferrer" class="rounded-md bg-mint px-5 py-3 font-bold text-ink hover:bg-emerald-400">See this flight</a>
+        <a class="button" href="{{ watch.booking_url }}" rel="noopener noreferrer">See this flight</a>
         {% endif %}
         {% if watch.status == "active" and not can_simulate %}
-        <p class="text-mute">We'll email {{ watch.masked_email }} once, when a flight fits. Checks run {{ settings.poll_seconds | interval }}.</p>
+        <p>We look {{ settings.poll_seconds | interval }} and will email {{ watch.masked_email }} once, when a flight fits.</p>
         {% endif %}
         {% if price_hit %}
-        <p class="text-mute">
+        <p>
           {% if not watch.notified_at %}The email to {{ watch.masked_email }} hasn't gone out yet. We'll keep retrying for 23 hours.
-          {% elif settings.demo_mode %}Demo mode writes the alert to the server log instead of emailing it.
-          {% else %}Alert sent to {{ watch.masked_email }}.{% endif %}
+          {% elif settings.demo_mode %}In the demo, the email is written to the server log instead of sent. Here's what it looks like.
+          {% else %}We emailed {{ watch.masked_email }}. This watch is finished.{% endif %}
         </p>
         {% endif %}
       </div>
-      <p id="action-error" role="alert" class="mt-3 text-sm text-red-400 empty:hidden"></p>
+      <p id="action-error" class="error" role="alert"></p>
 
       {% if price_hit and settings.demo_mode %}
-      <section class="mt-10">
-        <h2 class="font-bold">The alert email</h2>
-        <p class="mt-1 text-sm text-mute">Subject: {{ alert_subject }}</p>
-        <iframe title="Alert email preview" sandbox srcdoc="{{ alert_html | string | forceescape }}" class="mt-4 h-128 w-full rounded-xl border border-line"></iframe>
+      <section>
+        <h2>The alert email</h2>
+        <p>Subject: {{ alert_subject }}</p>
+        <iframe class="mail" title="Alert email preview" sandbox srcdoc="{{ alert_html | string | forceescape }}"></iframe>
       </section>
       {% endif %}
 
       {% if snapshots %}
-      <section class="mt-10">
-        <h2 class="font-bold">Price checks</h2>
-        <table class="mt-3 w-full text-left tabular-nums">
-          <thead class="text-sm text-mute">
-            <tr class="border-b border-line"><th class="py-2 font-normal">Time</th><th class="py-2 font-normal">Result</th><th class="py-2 text-right font-normal">Cheapest match</th></tr>
-          </thead>
+      <section>
+        <h2>Every time we looked</h2>
+        <table class="log">
+          <thead><tr><th scope="col">When</th><th scope="col">Result</th><th scope="col">Cheapest fit</th></tr></thead>
           <tbody>
             {% for snapshot in snapshots %}
-            <tr class="border-b border-line">
-              <td class="py-2.5 pr-3"><time datetime="{{ snapshot.observed_at }}">{{ snapshot.observed_at | utc_label }}</time></td>
-              <td class="py-2.5 pr-3 text-mute">
-                {%- if snapshot.status == "missing_price" %}No flight fit your rules
+            <tr>
+              <td><time datetime="{{ snapshot.observed_at }}">{{ snapshot.observed_at | utc_label }}</time></td>
+              <td>
+                {%- if snapshot.status == "missing_price" %}Nothing fit your rules
                 {%- elif snapshot.status == "error" %}Search didn't respond
-                {%- elif snapshot.observed_price <= watch.max_price %}<span class="text-mint">Within your limit</span>
+                {%- elif snapshot.observed_price <= watch.max_price %}<span class="hit">Within your limit</span>
                 {%- else %}Over your limit{% endif -%}
               </td>
-              <td class="py-2.5 text-right font-semibold">{{ snapshot.observed_price | money }}</td>
+              <td>{{ snapshot.observed_price | money }}</td>
             </tr>
             {% endfor %}
           </tbody>
         </table>
       </section>
       {% endif %}
-    </main>
+    </div>
   </div>
-
-  <script>
-    const REFRESH_MS = 5000;
-
-    const localiseTimes = () => {
-      for (const time of document.querySelectorAll("time")) {
-        time.textContent = new Date(time.dateTime).toLocaleString([], {
-          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
-        });
-      }
-    };
-
-    // The server renders the page, so refreshing means swapping in its newer copy.
-    const refresh = async () => {
-      const response = await fetch(location.href);
-      if (!response.ok) return;
-      const page = new DOMParser().parseFromString(await response.text(), "text/html");
-      document.getElementById("live").replaceWith(page.getElementById("live"));
-      localiseTimes();
-    };
-
-    document.addEventListener("click", async (event) => {
-      const button = event.target.closest("[data-post]");
-      if (!button) return;
-      button.disabled = true;
-      try {
-        const response = await fetch(button.dataset.post, { method: "POST" });
-        const body = await response.json();
-        if (!response.ok) throw new Error(body.detail);
-        if (body.checkout_url) location.assign(body.checkout_url);
-        else await refresh();
-      } catch (problem) {
-        document.getElementById("action-error").textContent = problem.message;
-        button.disabled = false;
-      }
-    });
-
-    setInterval(() => {
-      const live = document.getElementById("live");
-      const waiting = live.dataset.status === "active" || live.dataset.status === "pending_payment";
-      const busy = live.querySelector("[data-post]:disabled") || live.contains(document.activeElement);
-      if (waiting && !busy && !document.hidden) refresh().catch(() => {});
-    }, REFRESH_MS);
-    localiseTimes();
-  </script>
-</body>
-</html>
+</main>
+<script src="{{ asset('watch.js') }}"></script>
+{% endblock %}
