@@ -68,7 +68,7 @@ class Payments:
                     "price_data": {
                         "currency": "usd",
                         "unit_amount": self._settings.watch_price_cents,
-                        "product_data": {"name": f"Price watch: {watch.event_name}"},
+                        "product_data": {"name": f"Flight watch: {watch.route}, {watch.dates}"},
                     },
                 }
             ],

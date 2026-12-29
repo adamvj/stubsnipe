@@ -2,8 +2,11 @@
 
 import hashlib
 import hmac
+import html
 import json
+import re
 import time
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -11,12 +14,28 @@ from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.main import chart, create_app, money
-from app.providers.base import PriceSnapshot, ProviderError
-from app.providers.mock import DEMO_EVENTS
+from app.main import chart, create_app, interval_label, money
+from app.providers.base import Leg, Offer, ProviderError, RouteNotFound
+from app.providers.mock import DEMO_ROUTES
 
 WEBHOOK_SECRET = "whsec_test"
-SEATGEEK_URL = "https://seatgeek.com/band-tickets/austin/concert/6123456"
+TODAY = datetime.now(UTC).date()
+
+
+READY_EXCEPT_FLIGHTS = {
+    "demo_mode": False,
+    "stripe_webhook_secret": "whsec_x",
+    "resend_api_key": "re_x",
+}
+
+
+def day(offset):
+    return (TODAY + timedelta(days=offset)).isoformat()
+
+
+def offer(price, stops=0):
+    leg = Leg("Test Air", "TA 1", stops, datetime(2027, 3, 5, 9))
+    return Offer(price, (leg,), carry_on=True)
 
 
 def make_client(tmp_path, **overrides):
@@ -47,18 +66,17 @@ def demo(tmp_path):
 
 @pytest.fixture
 def live(tmp_path, monkeypatch):
-    """Demo off, Stripe test mode on, with SeatGeek and Stripe's network calls stubbed."""
+    """Demo off, Stripe test mode on, with Duffel and Stripe's network calls stubbed."""
     client = make_client(
         tmp_path,
         demo_mode=False,
-        seatgeek_client_id="cid",
+        duffel_access_token="duffel_test_x",
         stripe_secret_key="sk_test_x",
         stripe_webhook_secret=WEBHOOK_SECRET,
         admin_token="letmein",
     )
-    provider = client.app.state.services.providers.get("seatgeek")
-    client.event = PriceSnapshot("Band", "Hall", 150.0)
-    monkeypatch.setattr(provider, "fetch", lambda _: client.event)
+    client.offers = [offer(450.0)]
+    monkeypatch.setattr(client.app.state.services.provider, "search", lambda _: client.offers)
 
     client.sessions = []
 
@@ -74,10 +92,19 @@ def live(tmp_path, monkeypatch):
         yield client
 
 
-def new_watch(client, url=DEMO_EVENTS[0].url, target=50, email="fan@gmail.com"):
-    return client.post(
-        "/api/watches", json={"event_url": url, "target_price": target, "contact_email": email}
-    )
+def new_watch(client, **fields):
+    body = {
+        "origin": "AUS",
+        "destination": "CUN",
+        "depart_date": day(60),
+        "return_date": day(65),
+        "nonstop_only": True,
+        "include_carry_on": True,
+        "max_price": 100,
+        "contact_email": "fan@gmail.com",
+        **fields,
+    }
+    return client.post("/api/watches", json=body)
 
 
 def send_webhook(
@@ -114,9 +141,23 @@ def test_health(demo):
     assert demo.get("/health").json() == {"status": "ok", "demo_mode": True}
 
 
-def test_landing_page_lists_the_demo_events(demo):
+def test_landing_page_presets_are_valid_watches(demo):
     page = demo.get("/").text
-    assert all(event.name in page for event in DEMO_EVENTS)
+    assert all(route.cities in page for route in DEMO_ROUTES)
+    presets = [json.loads(html.unescape(p)) for p in re.findall(r'data-preset="([^"]+)"', page)]
+    assert len(presets) == 3
+    for preset in presets:
+        watch_id = new_watch(demo, **preset).json()["watch_id"]
+        demo.get(f"/demo/checkout/{watch_id}")
+        assert status_of(demo, watch_id) == "active"  # not already within the suggested limit
+
+
+def test_app_name_is_one_setting(tmp_path):
+    with make_client(tmp_path, app_name="FareSnipe") as client:
+        watch_id = new_watch(client).json()["watch_id"]
+        pages = client.get("/").text + client.get(f"/watch/{watch_id}").text
+        assert "FareSnipe" in pages
+        assert "StubSnipe" not in pages
 
 
 def test_full_demo_flow(demo):
@@ -129,42 +170,61 @@ def test_full_demo_flow(demo):
     assert (paid.status_code, paid.headers["location"]) == (303, f"/watch/{watch_id}?activated=1")
     detail = demo.get(f"/api/watches/{watch_id}").json()
     assert detail["status"] == "active"
-    assert detail["last_seen_price"] > 50
+    assert detail["last_seen_price"] > 100
+    assert "nonstop" in detail["matched_flight_summary"]
     assert "Simulate Price Drop" in demo.get(f"/watch/{watch_id}").text
 
     dropped = demo.post(f"/api/demo/drop-price/{watch_id}")
     assert dropped.json() == {"checked": 1, "triggered": 1, "errors": 0}
     detail = demo.get(f"/api/watches/{watch_id}").json()
     assert detail["status"] == "triggered"
-    assert detail["last_seen_price"] <= 50
+    assert detail["last_seen_price"] <= 100
     assert [s["status"] for s in detail["price_snapshots"]] == ["ok", "ok"]
     page = demo.get(f"/watch/{watch_id}").text
     assert "The alert email" in page
+    assert detail["matched_flight_summary"] in page
     assert "Simulate Price Drop" not in page
 
     assert demo.post(f"/api/demo/drop-price/{watch_id}").status_code == 409
 
 
 def test_poll_now_reports_counts(demo):
-    demo.get(new_watch(demo, target=50).json()["checkout_url"])
+    demo.get(new_watch(demo).json()["checkout_url"])
     assert demo.post("/api/admin/poll-now").json() == {"checked": 1, "triggered": 0, "errors": 0}
 
 
 @pytest.mark.parametrize(
-    "fields",
+    ("fields", "field"),
     [
-        {"target": 0},
-        {"target": -1},
-        {"target": "NaN"},
-        {"email": "nope"},
-        {"url": "not a url"},
-        {"url": "javascript:alert(1)"},
-        {"url": "https://example.com/event/1"},
-        {"url": SEATGEEK_URL},  # valid, but no SeatGeek key is configured
+        ({"max_price": 0}, "max_price"),
+        ({"max_price": "NaN"}, "max_price"),
+        ({"contact_email": "nope"}, "contact_email"),
+        ({"origin": "AUSTIN"}, "origin"),
+        ({"destination": "aus"}, "destination"),
+        ({"depart_date": day(-3)}, "depart_date"),
+        ({"depart_date": day(400)}, "depart_date"),
+        ({"return_date": day(59)}, "return_date"),
+        ({"earliest_depart_hour": 24}, "earliest_depart_hour"),
+        ({"earliest_depart_hour": 12, "latest_depart_hour": 12}, "latest_depart_hour"),
     ],
 )
-def test_bad_input_is_rejected(demo, fields):
-    assert new_watch(demo, **fields).status_code == 422
+def test_bad_input_names_the_field(demo, fields, field):
+    response = new_watch(demo, **fields)
+    assert response.status_code == 422
+    assert response.json()["detail"][0]["loc"][-1] == field
+
+
+def test_airport_codes_are_tidied_and_one_way_works(demo):
+    watch_id = new_watch(demo, origin=" aus ", return_date=None).json()["watch_id"]
+    detail = demo.get(f"/api/watches/{watch_id}").json()
+    assert (detail["origin"], detail["return_date"]) == ("AUS", None)
+    assert "one way" in demo.get(f"/watch/{watch_id}").text
+
+
+def test_demo_explains_which_routes_it_has(demo):
+    response = new_watch(demo, destination="LHR")
+    assert response.status_code == 404
+    assert "AUS to CUN" in response.json()["detail"]
 
 
 def test_unknown_watch(demo):
@@ -187,7 +247,7 @@ def test_public_responses_hide_private_fields(demo):
 
 
 def test_payment_activates_the_watch(live):
-    created = new_watch(live, SEATGEEK_URL, target=100).json()
+    created = new_watch(live).json()
     watch_id = created["watch_id"]
     assert created["checkout_url"] == "https://checkout.stripe.test/pay"
     params = live.sessions[0].params
@@ -202,7 +262,7 @@ def test_payment_activates_the_watch(live):
 
 
 def test_replayed_webhook_does_not_reactivate(live):
-    watch_id = new_watch(live, SEATGEEK_URL, target=200).json()["watch_id"]
+    watch_id = new_watch(live, max_price=500).json()["watch_id"]
     for _ in range(2):
         assert send_webhook(live, watch_id).status_code == 200
     assert status_of(live, watch_id) == "triggered"
@@ -210,24 +270,33 @@ def test_replayed_webhook_does_not_reactivate(live):
 
 
 def test_forged_webhook_is_rejected(live):
-    watch_id = new_watch(live, SEATGEEK_URL).json()["watch_id"]
+    watch_id = new_watch(live).json()["watch_id"]
     assert send_webhook(live, watch_id, secret="whsec_wrong").status_code == 400
     assert live.post("/webhook/stripe", content="{}").status_code == 400
     assert status_of(live, watch_id) == "pending_payment"
 
 
 def test_unsettled_payment_waits_for_the_money(live):
-    watch_id = new_watch(live, SEATGEEK_URL).json()["watch_id"]
+    watch_id = new_watch(live).json()["watch_id"]
     send_webhook(live, watch_id, payment_status="unpaid")
     assert status_of(live, watch_id) == "pending_payment"
     send_webhook(live, watch_id, kind="checkout.session.async_payment_succeeded")
     assert status_of(live, watch_id) == "active"
 
 
-def test_nobody_is_charged_when_there_is_no_price(live):
-    live.event = PriceSnapshot("Band", "Hall", None)
-    assert new_watch(live, SEATGEEK_URL).status_code == 422
+def test_nobody_is_charged_when_there_are_no_flights(live):
+    live.offers = []
+    assert new_watch(live).status_code == 422
     assert live.sessions == []
+
+
+def test_a_watch_can_be_bought_before_any_flight_fits(live):
+    live.offers = [offer(50, stops=1)]
+    watch_id = new_watch(live, nonstop_only=True).json()["watch_id"]
+    send_webhook(live, watch_id)
+    detail = live.get(f"/api/watches/{watch_id}").json()
+    assert (detail["status"], detail["last_seen_price"]) == ("active", None)
+    assert "No match" in live.get(f"/watch/{watch_id}").text
 
 
 @pytest.mark.parametrize(
@@ -241,7 +310,7 @@ def test_nobody_is_charged_when_there_is_no_price(live):
 def test_resuming_checkout_never_double_charges(
     live, monkeypatch, stripe_status, expected_url, sessions
 ):
-    watch_id = new_watch(live, SEATGEEK_URL).json()["watch_id"]
+    watch_id = new_watch(live).json()["watch_id"]
     earlier = SimpleNamespace(status=stripe_status, url="https://checkout.stripe.test/open")
     monkeypatch.setattr("app.payments.stripe.checkout.Session.retrieve", lambda *a, **k: earlier)
 
@@ -252,24 +321,27 @@ def test_resuming_checkout_never_double_charges(
 
 
 def test_resuming_a_paid_watch_is_refused(live):
-    watch_id = new_watch(live, SEATGEEK_URL, target=100).json()["watch_id"]
+    watch_id = new_watch(live).json()["watch_id"]
     send_webhook(live, watch_id)
     assert live.post(f"/api/watches/{watch_id}/checkout").status_code == 409
 
 
-def test_provider_outage_is_a_502(live, monkeypatch):
+@pytest.mark.parametrize(
+    ("error", "status"), [(ProviderError("down"), 502), (RouteNotFound("No such route"), 404)]
+)
+def test_search_failures_are_explained(live, monkeypatch, error, status):
     def fail(_):
-        raise ProviderError("down")
+        raise error
 
-    monkeypatch.setattr(live.app.state.services.providers.get("seatgeek"), "fetch", fail)
-    assert new_watch(live, SEATGEEK_URL).status_code == 502
+    monkeypatch.setattr(live.app.state.services.provider, "search", fail)
+    assert new_watch(live).status_code == status
 
 
 # --- guards ----------------------------------------------------------------
 
 
 def test_demo_routes_are_closed_outside_demo_mode(live):
-    watch_id = new_watch(live, SEATGEEK_URL).json()["watch_id"]
+    watch_id = new_watch(live).json()["watch_id"]
     assert live.post(f"/api/demo/drop-price/{watch_id}").status_code == 404
     assert live.get(f"/demo/checkout/{watch_id}").status_code == 404
     assert status_of(live, watch_id) == "pending_payment"
@@ -282,10 +354,10 @@ def test_poll_now_needs_the_admin_token_outside_demo_mode(live):
 
 
 def test_missing_stripe_key_does_not_mean_free_outside_demo_mode(tmp_path, monkeypatch):
-    with make_client(tmp_path, demo_mode=False, seatgeek_client_id="cid") as client:
-        provider = client.app.state.services.providers.get("seatgeek")
-        monkeypatch.setattr(provider, "fetch", lambda _: PriceSnapshot("Band", None, 150.0))
-        assert new_watch(client, SEATGEEK_URL).status_code == 503
+    with make_client(tmp_path, demo_mode=False, duffel_access_token="duffel_test_x") as client:
+        provider = client.app.state.services.provider
+        monkeypatch.setattr(provider, "search", lambda _: [offer(150.0)])
+        assert new_watch(client).status_code == 503
 
 
 @pytest.mark.parametrize(
@@ -294,11 +366,34 @@ def test_missing_stripe_key_does_not_mean_free_outside_demo_mode(tmp_path, monke
         {"demo_mode": True},
         {"demo_mode": False},
         {"demo_mode": False, "stripe_webhook_secret": "whsec_x"},
+        {**READY_EXCEPT_FLIGHTS},
+        {**READY_EXCEPT_FLIGHTS, "duffel_access_token": "duffel_test_x"},
     ],
 )
 def test_live_stripe_key_requires_working_delivery(overrides):
     with pytest.raises(ValidationError):
         Settings(_env_file=None, stripe_secret_key="sk_live_x", **overrides)
+
+
+def test_live_configuration_is_accepted():
+    Settings(
+        _env_file=None,
+        stripe_secret_key="sk_live_x",
+        duffel_access_token="duffel_live_x",
+        **READY_EXCEPT_FLIGHTS,
+    )
+
+
+@pytest.mark.parametrize(
+    ("fields", "seconds"),
+    [
+        ({"demo_mode": True}, 60),
+        ({"demo_mode": False}, 900),
+        ({"demo_mode": False, "poll_interval_seconds": 3600}, 3600),
+    ],
+)
+def test_poll_interval_defaults(fields, seconds):
+    assert Settings(_env_file=None, **fields).poll_seconds == seconds
 
 
 def test_scheduler_polls_in_the_background(tmp_path, monkeypatch):
@@ -321,6 +416,14 @@ def test_scheduler_polls_in_the_background(tmp_path, monkeypatch):
 )
 def test_money(value, text):
     assert money(value) == text
+
+
+@pytest.mark.parametrize(
+    ("seconds", "text"),
+    [(60, "every minute"), (900, "every 15 minutes"), (45, "every 45 seconds")],
+)
+def test_interval_label(seconds, text):
+    assert interval_label(seconds) == text
 
 
 def test_chart_leaves_a_gap_for_unknown_prices():

@@ -1,1 +1,1 @@
-"""StubSnipe: a ticket price-drop monitor."""
+"""StubSnipe: flight alerts that follow strict rules."""

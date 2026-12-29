@@ -1,8 +1,8 @@
 <!doctype html>
 <html lang="en">
 <head>
-  <title>StubSnipe: ticket price-drop alerts</title>
-  <meta name="description" content="Set your price for a concert or game. Get one email when the cheapest ticket reaches it.">
+  <title>{{ settings.app_name }}: flight alerts that follow your rules</title>
+  <meta name="description" content="Set your flight rules and your top price. Get one email when a flight fits.">
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
@@ -26,15 +26,29 @@
     }
     @utility wide { font-stretch: 125%; }
     @utility field { @apply w-full rounded-md border border-line bg-ink px-3.5 py-3 text-base placeholder:text-mute/70; }
+    @utility label { @apply mb-1.5 block text-sm font-medium; }
   </style>
-  <style>body { background: #0B0B0F; color: #fff }</style>
+  <style>
+    body { background: #0B0B0F; color: #fff }
+    input[type="date"], select { color-scheme: dark; min-height: 3.125rem }
+  </style>
 </head>
 <body>
+  {% macro hours(name, label, blank) %}
+  <div>
+    <label for="{{ name }}" class="label">{{ label }}</label>
+    <select id="{{ name }}" name="{{ name }}" class="field">
+      <option value="">{{ blank }}</option>
+      {% for hour in range(24) %}<option value="{{ hour }}">{{ hour | hour_label }}</option>{% endfor %}
+    </select>
+  </div>
+  {% endmacro %}
+
   <div class="mx-auto max-w-6xl px-5 pb-16 sm:px-8">
     <header class="flex items-center justify-between gap-4 py-6">
-      <a href="/" class="wide text-lg font-extrabold">StubSnipe</a>
+      <a href="/" class="wide text-lg font-extrabold">{{ settings.app_name }}</a>
       {% if settings.demo_mode %}
-      <p class="text-right text-sm text-mute">Demo with simulated prices</p>
+      <p class="text-right text-sm text-mute">Demo with simulated flights</p>
       {% endif %}
     </header>
 
@@ -42,34 +56,58 @@
     <p role="status" class="mb-4 rounded-md border border-line bg-panel px-4 py-3">{{ notice }}</p>
     {% endif %}
 
-    <main class="grid gap-x-14 gap-y-10 pt-6 lg:grid-cols-[1fr_25rem] lg:pt-12">
+    <main class="grid gap-x-14 gap-y-10 pt-6 lg:grid-cols-[1fr_27rem] lg:grid-rows-[auto_1fr] lg:pt-12">
       <div>
-        <h1 class="wide max-w-[14ch] text-5xl leading-[1.02] font-extrabold tracking-tight text-balance sm:text-6xl">
-          Name your price for the show.
+        <h1 class="wide max-w-[17ch] text-4xl leading-[1.05] font-extrabold tracking-tight text-balance sm:text-5xl">
+          Name your price for a flight you'd actually take.
         </h1>
-        <p class="mt-5 max-w-[46ch] text-lg text-mute">
-          We check the cheapest ticket around the clock and email you once, the moment it
-          reaches your number.
+        <p class="mt-5 max-w-[48ch] text-lg text-mute">
+          Nonstop. Carry-on included. Leaving when you want. We check {{ settings.poll_seconds | interval }}
+          and email you once, when a flight fits every rule.
         </p>
       </div>
 
       <form id="watch-form" novalidate class="self-start rounded-xl bg-panel p-6 lg:row-span-2">
-        <h2 class="text-xl font-bold">Set up a watch</h2>
+        <h2 class="text-xl font-bold">Set your rules</h2>
 
-        <label for="event_url" class="mt-5 mb-1.5 block text-sm font-medium">Event link</label>
-        <input id="event_url" name="event_url" type="url" required class="field" placeholder="https://seatgeek.com/…"
-               aria-describedby="event_hint" value="{{ events[0].url if events }}">
-        <p id="event_hint" class="mt-1.5 text-sm text-mute">{{ supported_links }}</p>
+        <div class="mt-5 grid grid-cols-2 gap-x-3 gap-y-5">
+          <div>
+            <label for="origin" class="label">From</label>
+            <input id="origin" name="origin" required pattern="[A-Za-z]{3}" maxlength="3" autocapitalize="characters" autocomplete="off" spellcheck="false" class="field uppercase placeholder:normal-case" placeholder="AUS">
+          </div>
+          <div>
+            <label for="destination" class="label">To</label>
+            <input id="destination" name="destination" required pattern="[A-Za-z]{3}" maxlength="3" autocapitalize="characters" autocomplete="off" spellcheck="false" class="field uppercase placeholder:normal-case" placeholder="CUN">
+          </div>
+          <div>
+            <label for="depart_date" class="label">Depart</label>
+            <input id="depart_date" name="depart_date" type="date" required min="{{ today }}" class="field">
+          </div>
+          <div>
+            <label for="return_date" class="label">Return <span class="font-normal text-mute">(optional)</span></label>
+            <input id="return_date" name="return_date" type="date" min="{{ today }}" class="field">
+          </div>
 
-        <label for="target_price" class="mt-5 mb-1.5 block text-sm font-medium">Alert me at or below</label>
-        <div class="relative">
-          <span class="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-mute" aria-hidden="true">$</span>
-          <input id="target_price" name="target_price" type="number" inputmode="decimal" min="0.01" max="100000" step="0.01"
-                 required class="field pl-7 tabular-nums" value="{{ events[0].suggested_target if events }}">
+          <div class="col-span-2 grid gap-3 border-y border-line py-4">
+            <label class="flex cursor-pointer items-center gap-3"><input type="checkbox" name="nonstop_only" class="size-5 accent-mint"> Nonstop only</label>
+            <label class="flex cursor-pointer items-center gap-3"><input type="checkbox" name="include_carry_on" class="size-5 accent-mint"> Carry-on included in the price</label>
+          </div>
+
+          {{ hours("earliest_depart_hour", "Leave no earlier than", "Any time") }}
+          {{ hours("latest_depart_hour", "Leave no later than", "Any time") }}
+
+          <div class="col-span-2">
+            <label for="max_price" class="label">Most you'll pay <span class="font-normal text-mute">(total for one adult)</span></label>
+            <div class="relative">
+              <span class="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-mute" aria-hidden="true">$</span>
+              <input id="max_price" name="max_price" type="number" inputmode="decimal" min="0.01" max="100000" step="0.01" required class="field pl-7 tabular-nums">
+            </div>
+          </div>
+          <div class="col-span-2">
+            <label for="contact_email" class="label">Email</label>
+            <input id="contact_email" name="contact_email" type="email" autocomplete="email" required class="field" placeholder="you@email.com">
+          </div>
         </div>
-
-        <label for="contact_email" class="mt-5 mb-1.5 block text-sm font-medium">Email</label>
-        <input id="contact_email" name="contact_email" type="email" autocomplete="email" required class="field" placeholder="you@email.com">
 
         <p id="form-error" role="alert" class="mt-4 text-sm text-red-400 empty:hidden"></p>
 
@@ -82,25 +120,25 @@
         </p>
       </form>
 
-      {% if events %}
+      {% if presets %}
       <section aria-labelledby="board-title">
-        <h2 id="board-title" class="font-bold">Demo events</h2>
-        <p class="mt-1 text-sm text-mute">Pick one to fill in the form. Lines show the last 24 hours.</p>
+        <h2 id="board-title" class="font-bold">Demo routes</h2>
+        <p class="mt-1 text-sm text-mute">Pick one to fill in the form. Prices are the cheapest flight that fits its rules, over the last 24 hours.</p>
         <ul class="mt-4 border-t border-line">
-          {% for event in events %}
+          {% for preset in presets %}
           <li class="border-b border-line">
-            <button type="button" data-url="{{ event.url }}" data-target="{{ event.suggested_target }}"
-                    aria-pressed="{{ 'true' if loop.first else 'false' }}"
+            <button type="button" data-preset="{{ preset.form | tojson | forceescape }}" aria-pressed="false"
                     class="group flex w-full cursor-pointer items-center gap-4 py-4 text-left">
               <span aria-hidden="true" class="size-4 shrink-0 rounded-full border-2 border-mute group-aria-pressed:border-[5px] group-aria-pressed:border-mint"></span>
               <span class="min-w-0 flex-1">
-                <span class="block font-semibold group-hover:text-mint">{{ event.name }}</span>
-                <span class="block text-sm text-mute">{{ event.venue }}</span>
+                <span class="block font-semibold group-hover:text-mint">{{ preset.cities }}</span>
+                <span class="block text-sm text-mute">{{ preset.dates }}</span>
+                <span class="block text-sm text-mute">{{ preset.rules | join(", ") }}</span>
               </span>
-              <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" class="hidden h-9 w-32 shrink-0 text-mint sm:block">
-                <path d="{{ event.chart.path }}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" class="hidden h-9 w-28 shrink-0 text-mint sm:block">
+                <path d="{{ preset.chart.path }}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
               </svg>
-              <span class="w-16 shrink-0 text-right text-xl font-bold tabular-nums">{{ event.price | money }}</span>
+              <span class="w-16 shrink-0 text-right text-xl font-bold tabular-nums">{{ preset.price | money }}</span>
             </button>
           </li>
           {% endfor %}
@@ -110,64 +148,73 @@
     </main>
 
     <footer class="mt-16 max-w-[70ch] text-sm text-mute">
-      Alerts use the lowest price the ticket site reports. Fees can be added at checkout, and a cheap
-      ticket can sell before you get there. StubSnipe doesn't sell tickets.
+      Fares can change or sell out before you book. Check the price and bag allowance with the airline
+      before you pay. {{ settings.app_name }} doesn't sell flights.
     </footer>
   </div>
 
   <script>
     const form = document.getElementById("watch-form");
     const error = document.getElementById("form-error");
-    const picks = [...document.querySelectorAll("[data-url]")];
+    const presets = [...document.querySelectorAll("[data-preset]")];
     const problems = {
-      event_url: "Enter the full event link, starting with https://",
-      target_price: "Enter a price between $0.01 and $100,000.",
+      origin: "Enter a 3-letter airport code, like AUS.",
+      destination: "Enter a 3-letter airport code, like CUN.",
+      depart_date: "Choose a departure date from today onward.",
+      return_date: "Choose a return date from today onward.",
+      max_price: "Enter a price between $0.01 and $100,000.",
       contact_email: "Enter a valid email address.",
     };
 
-    const markPicked = () => {
-      for (const pick of picks) pick.setAttribute("aria-pressed", pick.dataset.url === form.event_url.value);
+    const applyPreset = (button) => {
+      for (const [name, value] of Object.entries(JSON.parse(button.dataset.preset))) {
+        const field = form.elements[name];
+        if (field.type === "checkbox") field.checked = value;
+        else field.value = value ?? "";
+      }
+      for (const preset of presets) preset.setAttribute("aria-pressed", preset === button);
     };
-    form.event_url.addEventListener("input", markPicked);
-    for (const pick of picks) {
-      pick.addEventListener("click", () => {
-        form.event_url.value = pick.dataset.url;
-        form.target_price.value = pick.dataset.target;
-        markPicked();
-      });
-    }
+    for (const button of presets) button.addEventListener("click", () => applyPreset(button));
 
     const showProblem = (field, message) => {
       error.textContent = message;
-      form[field]?.focus();
+      form.elements[field]?.focus();
     };
 
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       error.textContent = "";
-      const invalid = Object.keys(problems).find((name) => !form[name].checkValidity());
+      const invalid = Object.keys(problems).find((name) => !form.elements[name].checkValidity());
       if (invalid) return showProblem(invalid, problems[invalid]);
 
+      const body = {};
+      for (const field of form.elements) {
+        if (field.name) body[field.name] = field.type === "checkbox" ? field.checked : field.value || null;
+      }
       const button = form.querySelector("button");
       button.disabled = true;
       try {
         const response = await fetch("/api/watches", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(Object.fromEntries(new FormData(form))),
+          body: JSON.stringify(body),
         });
-        const body = await response.json();
-        if (response.ok) return location.assign(body.checkout_url);
+        const result = await response.json();
+        if (response.ok) return location.assign(result.checkout_url);
         // Validation errors arrive as a list, everything else as a sentence.
-        const field = Array.isArray(body.detail) ? body.detail[0].loc.at(-1) : null;
-        showProblem(field, field ? problems[field] : body.detail);
+        if (Array.isArray(result.detail)) {
+          const { loc, msg } = result.detail[0];
+          const ours = msg.startsWith("Value error, ");
+          showProblem(loc.at(-1), ours ? msg.slice(13) : problems[loc.at(-1)] ?? msg);
+        } else showProblem(null, result.detail);
       } catch {
-        error.textContent = "Couldn't reach StubSnipe. Check your connection and try again.";
+        error.textContent = "Couldn't connect. Check your connection and try again.";
       }
       button.disabled = false;
     });
     // Browsers restore a disabled button when you come back from checkout.
-    addEventListener("pageshow", () => { form.querySelector("button").disabled = false; markPicked(); });
+    addEventListener("pageshow", () => { form.querySelector("button").disabled = false; });
+    if (presets.length && !form.elements.origin.value) applyPreset(presets[0]);
   </script>
 </body>
 </html>

@@ -1,7 +1,9 @@
-"""Core rules: when a watch triggers, when it must not, and how alerts are delivered."""
+"""Core rules: which flights count, when a watch triggers, and how alerts are delivered."""
 
+import json
 import logging
 import threading
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -9,38 +11,47 @@ import pytest
 from app.config import RedactingFormatter, Settings
 from app.db import Database
 from app.notifier import Notifier
-from app.providers import ProviderRegistry
 from app.providers.base import (
-    EventNotFound,
-    EventProvider,
-    PriceSnapshot,
+    FlightProvider,
+    FlightQuery,
+    FlightRules,
+    Leg,
+    Offer,
     ProviderError,
+    RouteNotFound,
+    cheapest_match,
     clean_price,
 )
-from app.providers.mock import DEMO_EVENTS, MockProvider
-from app.providers.seatgeek import SeatGeekProvider
-from app.providers.ticketmaster import TicketmasterProvider
+from app.providers.duffel import DuffelProvider
+from app.providers.mock import DEMO_ROUTES, MockProvider
 from app.watcher import Watcher
 
+DEPART = (datetime.now(UTC).date() + timedelta(days=60)).isoformat()
 
-class FakeProvider(EventProvider):
-    """Serves whatever the test puts in `prices`. An exception is raised instead of returned."""
 
-    name = "seatgeek"
+def offer(price, *, stops=0, carry_on=True, hour=9, minute=0, return_stops=None):
+    day = datetime.fromisoformat(DEPART)
+    legs = [Leg("Test Air", "TA 1", stops, day.replace(hour=hour, minute=minute))]
+    if return_stops is not None:
+        legs.append(Leg("Test Air", "TA 2", return_stops, day + timedelta(days=5)))
+    return Offer(price, tuple(legs), carry_on, "https://example.com/book")
+
+
+class FakeProvider(FlightProvider):
+    """Serves the offers a test sets per destination. An exception is raised instead."""
+
+    name = "duffel"
 
     def __init__(self):
-        self.prices: dict[str, float | None | Exception] = {}
-        self.fetches = 0
+        self.offers: dict[str, list[Offer] | Exception] = {}
+        self.searches = 0
 
-    def parse_url(self, url):
-        return None
-
-    def fetch(self, external_id):
-        self.fetches += 1
-        price = self.prices[external_id]
-        if isinstance(price, Exception):
-            raise price
-        return PriceSnapshot("Test Event", "Test Venue", price)
+    def search(self, query):
+        self.searches += 1
+        result = self.offers[query.destination]
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 class FakeNotifier:
@@ -48,7 +59,7 @@ class FakeNotifier:
         self.sent: list[str] = []
         self.failing = False
 
-    def send_price_drop(self, watch):
+    def send_flight_alert(self, watch):
         if self.failing:
             raise RuntimeError("email service down")
         self.sent.append(watch.id)
@@ -74,83 +85,144 @@ def notifier():
 
 @pytest.fixture
 def watcher(db, provider, notifier):
-    return Watcher(db, ProviderRegistry([provider]), notifier)
+    return Watcher(db, provider, notifier)
 
 
-def add_watch(db, event_id="e1", target=100.0, active=True, provider="seatgeek"):
-    watch = db.create_watch(
-        event_provider=provider,
-        event_external_id=event_id,
-        event_name="Test Event",
-        event_url="https://seatgeek.com/test/concert/1",
-        venue="Test Venue",
-        target_price=target,
-        contact_email="fan@example.com",
-    )
+def add_watch(db, destination="CUN", *, max_price=300.0, active=True, **fields):
+    values = {
+        "provider": "duffel",
+        "origin": "AUS",
+        "destination": destination,
+        "depart_date": DEPART,
+        "contact_email": "fan@example.com",
+        "max_price": max_price,
+        **fields,
+    }
+    watch = db.create_watch(**values)
     if active:
         db.activate(watch.id)
     return watch.id
+
+
+# --- rules -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("rules", "cheap_but_wrong"),
+    [
+        ({"nonstop_only": True}, offer(50, stops=1)),
+        ({"nonstop_only": True}, offer(50, stops=0, return_stops=1)),
+        ({"include_carry_on": True}, offer(50, carry_on=False)),
+        ({"earliest_depart_hour": 8}, offer(50, hour=7, minute=59)),
+        ({"latest_depart_hour": 12}, offer(50, hour=12, minute=1)),
+    ],
+)
+def test_a_cheap_flight_that_breaks_a_rule_never_triggers(
+    db, provider, watcher, notifier, rules, cheap_but_wrong
+):
+    watch_id = add_watch(db, max_price=300, **rules)
+    provider.offers["CUN"] = [cheap_but_wrong]
+    watcher.poll_all()
+    watch = db.get_watch(watch_id)
+    assert (watch.status, watch.last_seen_price, notifier.sent) == ("active", None, [])
+
+    # A pricier flight that fits is still over budget, and the cheap one must not leak in.
+    provider.offers["CUN"] = [cheap_but_wrong, offer(400)]
+    watcher.poll_all()
+    assert db.get_watch(watch_id).status == "active"
+    assert db.get_watch(watch_id).last_seen_price == 400
+
+    # Same rules, same budget: a flight that fits both does trigger.
+    provider.offers["CUN"] = [cheap_but_wrong, offer(250)]
+    watcher.poll_all()
+    watch = db.get_watch(watch_id)
+    assert (watch.status, watch.last_seen_price) == ("triggered", 250)
+    assert "nonstop" in watch.matched_flight_summary
+    assert watch.booking_url == "https://example.com/book"
+    assert notifier.sent == [watch_id]
+
+
+def test_departure_window_includes_both_ends():
+    rules = FlightRules(earliest_depart_hour=8, latest_depart_hour=12)
+    assert rules.allow(offer(1, hour=8))
+    assert rules.allow(offer(1, hour=12))
+
+
+def test_no_rules_allows_everything():
+    assert FlightRules().allow(offer(1, stops=2, carry_on=False, hour=3))
+    assert FlightRules().labels == []
+
+
+def test_rule_labels_read_naturally():
+    assert FlightRules(True, True, 0, 12).labels == [
+        "Nonstop only",
+        "Carry-on included",
+        "Departs 12 AM to 12 PM",
+    ]
+
+
+def test_snapshot_says_why_nothing_matched():
+    nonstop = FlightRules(nonstop_only=True)
+    assert cheapest_match([], nonstop).raw_status == "no_offers"
+    assert cheapest_match([offer(50, stops=1)], nonstop).raw_status == "no_match"
+    assert cheapest_match([offer(90), offer(50)], nonstop).lowest_price == 50
 
 
 # --- triggering ------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
-    ("price", "status"), [(100.01, "active"), (100.0, "triggered"), (99.99, "triggered")]
+    ("price", "status"), [(300.01, "active"), (300.0, "triggered"), (299.99, "triggered")]
 )
-def test_triggers_at_or_below_target(db, provider, watcher, notifier, price, status):
-    watch_id = add_watch(db, target=100)
-    provider.prices["e1"] = price
+def test_triggers_at_or_below_the_limit(db, provider, watcher, notifier, price, status):
+    watch_id = add_watch(db, max_price=300)
+    provider.offers["CUN"] = [offer(price)]
 
     summary = watcher.poll_all()
 
     watch = db.get_watch(watch_id)
-    assert watch.status == status
-    assert watch.last_seen_price == price
+    assert (watch.status, watch.last_seen_price) == (status, price)
     assert summary.triggered == len(notifier.sent) == (status == "triggered")
     assert (watch.triggered_at is not None) == (status == "triggered")
 
 
-def test_unpaid_watch_is_never_checked(db, provider, watcher):
+def test_unpaid_watch_is_never_searched(db, provider, watcher):
     add_watch(db, active=False)
-    provider.prices["e1"] = 1
-
     assert watcher.poll_all().checked == 0
-    assert provider.fetches == 0
+    assert provider.searches == 0
 
 
-# --- unknown prices --------------------------------------------------------
+# --- no matching price -----------------------------------------------------
 
 
-def test_missing_price_is_recorded_and_never_triggers(db, provider, watcher, notifier):
-    watch_id = add_watch(db)
-    provider.prices["e1"] = None
+def test_no_match_is_recorded_and_never_triggers(db, provider, watcher, notifier):
+    watch_id = add_watch(db, nonstop_only=True)
+    provider.offers["CUN"] = [offer(10, stops=1)]
 
     summary = watcher.poll_all()
 
-    watch = db.get_watch(watch_id)
-    assert (watch.status, watch.last_seen_price) == ("active", None)
-    assert watch.last_checked_at is not None
+    assert db.get_watch(watch_id).last_checked_at is not None
     assert [(s.status, s.observed_price) for s in db.snapshots(watch_id)] == [
         ("missing_price", None)
     ]
-    assert (summary.triggered, notifier.sent) == (0, [])
+    assert (summary.triggered, summary.errors, notifier.sent) == (0, 0, [])
 
 
-def test_missing_price_keeps_the_last_known_price(db, provider, watcher):
+def test_no_match_keeps_the_last_known_match(db, provider, watcher):
     watch_id = add_watch(db)
-    provider.prices["e1"] = 150
+    provider.offers["CUN"] = [offer(350)]
     watcher.poll_all()
-    provider.prices["e1"] = None
+    provider.offers["CUN"] = []
     watcher.poll_all()
 
-    assert db.get_watch(watch_id).last_seen_price == 150
+    assert db.get_watch(watch_id).last_seen_price == 350
 
 
-def test_a_stale_low_price_cannot_trigger_on_a_missing_reading(db, provider, watcher, notifier):
-    watch_id = add_watch(db, target=100)
-    db.record_check(watch_id, 50, "ok")  # recorded, but the trigger step never ran
-    provider.prices["e1"] = None
+def test_a_stale_low_price_cannot_trigger_when_nothing_matches(db, provider, watcher, notifier):
+    watch_id = add_watch(db, max_price=300)
+    # Recorded, but the trigger step never ran.
+    db.record_check(watch_id, cheapest_match([offer(50)], FlightRules()))
+    provider.offers["CUN"] = []
 
     watcher.poll_all()
 
@@ -161,6 +233,7 @@ def test_a_stale_low_price_cannot_trigger_on_a_missing_reading(db, provider, wat
 @pytest.mark.parametrize("value", [None, 0, -5, float("nan"), float("inf"), True, "120", {}])
 def test_unusable_prices_become_unknown(value):
     assert clean_price(value) is None
+    assert cheapest_match([offer(value)], FlightRules()).lowest_price is None
 
 
 # --- one alert, delivered --------------------------------------------------
@@ -168,7 +241,7 @@ def test_unusable_prices_become_unknown(value):
 
 def test_alert_is_sent_once(db, provider, watcher, notifier):
     watch_id = add_watch(db)
-    provider.prices["e1"] = 80
+    provider.offers["CUN"] = [offer(200)]
 
     for _ in range(3):
         watcher.poll_all()
@@ -179,7 +252,7 @@ def test_alert_is_sent_once(db, provider, watcher, notifier):
 
 def test_only_one_concurrent_caller_wins_the_transition(db):
     watch_id = add_watch(db)
-    db.record_check(watch_id, 80, "ok")
+    db.record_check(watch_id, cheapest_match([offer(200)], FlightRules()))
     barrier = threading.Barrier(8)
     wins = []
 
@@ -196,9 +269,20 @@ def test_only_one_concurrent_caller_wins_the_transition(db):
     assert sorted(wins) == [False] * 7 + [True]
 
 
+def test_a_late_check_cannot_change_the_flight_that_triggered(db):
+    watch_id = add_watch(db)
+    db.record_check(watch_id, cheapest_match([offer(200)], FlightRules()))
+    db.trigger(watch_id)
+    db.record_check(watch_id, cheapest_match([offer(999, stops=1)], FlightRules()))
+
+    watch = db.get_watch(watch_id)
+    assert watch.last_seen_price == 200
+    assert "nonstop" in watch.matched_flight_summary
+
+
 def test_failed_email_is_retried_until_it_sends(db, provider, watcher, notifier):
     watch_id = add_watch(db)
-    provider.prices["e1"] = 80
+    provider.offers["CUN"] = [offer(200)]
     notifier.failing = True
     watcher.poll_all()
     assert db.get_watch(watch_id).status == "triggered"
@@ -212,29 +296,32 @@ def test_failed_email_is_retried_until_it_sends(db, provider, watcher, notifier)
     assert db.get_watch(watch_id).notified_at is not None
 
 
-def test_live_email_escapes_html_and_carries_an_idempotency_key(db, monkeypatch):
+def test_live_email_names_the_flight_escapes_html_and_is_idempotent(db, monkeypatch):
     calls = []
     monkeypatch.setattr("app.notifier.resend.Emails.send", lambda *args: calls.append(args))
     settings = Settings(_env_file=None, demo_mode=False, resend_api_key="re_test")
-    watch_id = add_watch(db)
-    db.record_check(watch_id, 80, "ok")
-    watch = db.get_watch(watch_id).model_copy(update={"event_name": "<b>Band</b>"})
+    watch_id = add_watch(db, nonstop_only=True)
+    db.record_check(watch_id, cheapest_match([offer(200)], FlightRules()))
+    watch = db.get_watch(watch_id)
+    watch.matched_flight_summary += " <b>x</b>"
 
-    Notifier(settings).send_price_drop(watch)
+    Notifier(settings).send_flight_alert(watch)
 
     [(params, options)] = calls
     assert params["to"] == ["fan@example.com"]
-    assert "<b>Band</b>" not in params["html"]
-    assert options == {"idempotency_key": f"price-drop/{watch_id}"}
+    assert "Test Air TA 1, nonstop" in params["html"]
+    assert "Nonstop only" in params["html"]
+    assert "<b>x</b>" not in params["html"]
+    assert options == {"idempotency_key": f"flight-alert/{watch_id}"}
 
 
-# --- error isolation -------------------------------------------------------
+# --- isolation, sharing and expiry -----------------------------------------
 
 
 @pytest.mark.parametrize("failure", [ProviderError("down"), KeyError("bug in an adapter")])
-def test_one_failing_event_does_not_stop_the_others(db, provider, watcher, notifier, failure):
-    broken, healthy = add_watch(db, "broken"), add_watch(db, "healthy")
-    provider.prices = {"broken": failure, "healthy": 80}
+def test_one_failing_search_does_not_stop_the_others(db, provider, watcher, notifier, failure):
+    broken, healthy = add_watch(db, "JFK"), add_watch(db, "CUN")
+    provider.offers = {"JFK": failure, "CUN": [offer(200)]}
 
     summary = watcher.poll_all()
 
@@ -244,109 +331,166 @@ def test_one_failing_event_does_not_stop_the_others(db, provider, watcher, notif
     assert notifier.sent == [healthy]
 
 
-def test_watches_on_the_same_event_share_one_request(db, provider, watcher):
-    add_watch(db, target=100)
-    add_watch(db, target=50)
-    provider.prices["e1"] = 80
+def test_watches_on_one_route_share_a_search_but_keep_their_own_rules(db, provider, watcher):
+    relaxed = add_watch(db)
+    strict = add_watch(db, nonstop_only=True)
+    provider.offers["CUN"] = [offer(200, stops=1)]
 
     summary = watcher.poll_all()
 
-    assert (summary.checked, summary.triggered, provider.fetches) == (2, 1, 1)
+    assert (summary.checked, provider.searches) == (2, 1)
+    assert db.get_watch(relaxed).status == "triggered"
+    assert db.get_watch(strict).status == "active"
 
 
-# --- mock provider ---------------------------------------------------------
+def test_watch_ends_after_departure_and_stops_searching(db, provider, watcher):
+    today = datetime.now(UTC).date()
+    departed = add_watch(db, depart_date=(today - timedelta(days=2)).isoformat())
+    yesterday = add_watch(db, depart_date=(today - timedelta(days=1)).isoformat())
+    provider.offers["CUN"] = []
+
+    assert watcher.poll_all().checked == 1
+
+    assert db.get_watch(departed).status == "expired"
+    assert db.get_watch(yesterday).status == "active"  # may still be that day somewhere
 
 
-def test_mock_prices_move_but_stay_near_the_baseline():
+# --- demo provider ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("route", DEMO_ROUTES)
+def test_demo_prices_move_and_cheaper_flights_break_the_rules(route):
     mock = MockProvider(clock=lambda: 1_800_000_000)
-    for event in DEMO_EVENTS:
-        history = mock.history(event, points=500)
-        assert len(set(history)) > 5
-        assert all(abs(p / event.baseline - 1) < 0.1 for p in history)
-        assert mock.fetch(event.id).lowest_price == history[-1]
+    query = route.preset(datetime.now(UTC).date())
+    history = mock.history(query, route.rules, points=500)
+    offers = mock.search(query)
+
+    assert len(set(history)) > 5
+    assert max(history) / min(history) < 1.25
+    assert cheapest_match(offers, route.rules).lowest_price == history[-1]
+    assert cheapest_match(offers, FlightRules()).lowest_price < history[-1]
 
 
-def test_simulated_drop_only_affects_the_chosen_watch(db, notifier):
-    watcher = Watcher(db, ProviderRegistry([MockProvider()]), notifier)
-    event_id = DEMO_EVENTS[0].id
-    chosen = add_watch(db, event_id, target=50, provider="mock")
-    other = add_watch(db, event_id, target=60, provider="mock")
+@pytest.mark.parametrize(
+    "rules",
+    [
+        {"nonstop_only": True, "include_carry_on": True},
+        {"earliest_depart_hour": 20},
+        {"latest_depart_hour": 3},
+        {"nonstop_only": True, "earliest_depart_hour": 1, "latest_depart_hour": 2},
+    ],
+)
+def test_simulated_drop_fits_the_rules_and_only_affects_its_watch(db, notifier, rules):
+    watcher = Watcher(db, MockProvider(), notifier)
+    chosen = add_watch(db, max_price=60, provider="mock", **rules)
+    other = add_watch(db, max_price=60, provider="mock", **rules)
 
     watcher.simulate_drop(db.get_watch(chosen))
     watcher.poll_all()
 
     assert db.get_watch(chosen).status == "triggered"
+    assert db.get_watch(chosen).last_seen_price == 55.2
     assert db.get_watch(other).status == "active"
 
 
-# --- real provider adapters (network stubbed) ------------------------------
+# --- Duffel adapter (network stubbed) --------------------------------------
+
+QUERY = FlightQuery("AUS", "CUN", "2027-03-05", "2027-03-10")
 
 
-def stub_client(status=200, json=None, error=None):
+def segment(departs, number, *, carry_on=1, operator="American Airlines"):
+    return {
+        "departing_at": departs,
+        "marketing_carrier": {"name": "American Airlines", "iata_code": "AA"},
+        "marketing_carrier_flight_number": number,
+        "operating_carrier": {"name": operator},
+        "passengers": [{"baggages": [{"type": "carry_on", "quantity": carry_on}]}],
+    }
+
+
+def duffel_offer(amount="310.50", currency="USD", slices=None):
+    slices = slices or [
+        [segment("2027-03-05T08:15:00", "10")],
+        [segment("2027-03-10T15:00:00", "11")],
+    ]
+    return {
+        "total_amount": amount,
+        "total_currency": currency,
+        "slices": [{"segments": segments} for segments in slices],
+    }
+
+
+def duffel(status=201, body=None, error=None, seen=None):
     def handler(request):
+        if seen is not None:
+            seen.append(request)
         if error:
             raise error
-        return httpx.Response(status, json=json)
+        return httpx.Response(status, json=body)
 
-    return httpx.Client(transport=httpx.MockTransport(handler))
-
-
-def test_seatgeek_reads_the_lowest_price():
-    body = {"title": "Show", "venue": {"name": "Hall"}, "stats": {"lowest_price": 74}}
-    snapshot = SeatGeekProvider("cid", stub_client(json=body)).fetch("1")
-    assert snapshot == PriceSnapshot("Show", "Hall", 74.0)
+    return DuffelProvider("SECRET", httpx.Client(transport=httpx.MockTransport(handler)))
 
 
-@pytest.mark.parametrize("stats", [{"lowest_price": None}, {}, None])
-def test_seatgeek_without_a_price_is_unknown(stats):
-    body = {"title": "Show", "venue": None, "stats": stats}
-    assert SeatGeekProvider("cid", stub_client(json=body)).fetch("1").lowest_price is None
+def test_duffel_request_and_offer_parsing():
+    seen = []
+    provider = duffel(body={"data": {"offers": [duffel_offer()]}}, seen=seen)
+
+    [found] = provider.search(QUERY)
+
+    assert (found.price, found.carry_on, found.booking_url) == (310.5, True, None)
+    assert found.summary == (
+        "American Airlines AA 10, nonstop, departs Fri Mar 5, 8:15 AM. "
+        "Return: American Airlines AA 11, nonstop, departs Wed Mar 10, 3:00 PM"
+    )
+    sent = json.loads(seen[0].content)["data"]
+    assert [s["departure_date"] for s in sent["slices"]] == ["2027-03-05", "2027-03-10"]
+    assert sent["slices"][1]["origin"] == "CUN"
+    assert seen[0].headers["Duffel-Version"] == "v2"
+    assert "SECRET" not in str(seen[0].url)
 
 
-def test_ticketmaster_face_value_is_not_used_as_a_price():
-    body = {
-        "name": "Show",
-        "priceRanges": [{"min": 20, "max": 90}],
-        "_embedded": {"venues": [{"name": "Hall"}]},
-    }
-    snapshot = TicketmasterProvider("key", stub_client(json=body)).fetch("1")
-    assert snapshot == PriceSnapshot("Show", "Hall", None)
+def test_duffel_connections_bags_and_operating_airline():
+    connecting = [
+        [
+            segment("2027-03-05T06:00:00", "10", operator="SkyWest"),
+            segment("2027-03-05T10:00:00", "20", carry_on=0),
+        ]
+    ]
+    [found] = duffel(body={"data": {"offers": [duffel_offer(slices=connecting)]}}).search(QUERY)
+    assert found.legs[0].stops == 1
+    assert not found.carry_on  # every flight must include it
+    assert "AA 10 / AA 20" in found.summary
+    assert "operated by SkyWest" in found.summary
+
+
+def test_duffel_skips_bad_offers_but_reports_when_all_are_bad():
+    euros, broken = duffel_offer(currency="EUR"), {"total_currency": "USD"}
+    mixed = duffel(body={"data": {"offers": [euros, broken, duffel_offer()]}})
+    assert len(mixed.search(QUERY)) == 1
+    with pytest.raises(ProviderError):
+        duffel(body={"data": {"offers": [euros, broken]}}).search(QUERY)
+    assert duffel(body={"data": {"offers": []}}).search(QUERY) == []
 
 
 @pytest.mark.parametrize(
-    ("client", "expected"),
+    ("provider", "expected"),
     [
-        (stub_client(404), EventNotFound),
-        (stub_client(403), ProviderError),
-        (stub_client(json=[]), ProviderError),
-        (stub_client(error=httpx.ReadTimeout("https://x/?client_id=SECRET")), ProviderError),
+        (duffel(422, {}), RouteNotFound),
+        (duffel(401, {}), ProviderError),
+        (duffel(body=[]), ProviderError),
+        (duffel(error=httpx.ReadTimeout("SECRET")), ProviderError),
     ],
 )
-def test_provider_failures_never_expose_the_key(client, expected):
+def test_duffel_failures_never_expose_the_token(provider, expected):
     with pytest.raises(expected) as caught:
-        SeatGeekProvider("SECRET", client).fetch("1")
+        provider.search(QUERY)
     assert "SECRET" not in str(caught.value)
-
-
-@pytest.mark.parametrize(
-    ("url", "expected"),
-    [
-        ("https://seatgeek.com/band-tickets/austin/concert/6123456", "6123456"),
-        ("https://www.seatgeek.com/band/concert/6123456?aid=1", "6123456"),
-        ("https://seatgeek.com/band-tickets", None),
-        ("https://seatgeek.com.evil.test/concert/6123456", None),
-        ("https://seatgeek.com@evil.test/concert/6123456", None),
-        ("https://notseatgeek.com/concert/6123456", None),
-    ],
-)
-def test_seatgeek_url_parsing(url, expected):
-    assert SeatGeekProvider("cid", stub_client()).parse_url(url) == expected
 
 
 def test_log_lines_are_redacted_including_tracebacks():
     formatter = RedactingFormatter("%(message)s", ["SECRET"])
     try:
-        raise ValueError("GET /?client_id=SECRET")
+        raise ValueError("token=SECRET")
     except ValueError as exc:
         info = (type(exc), exc, exc.__traceback__)
     record = logging.LogRecord("x", logging.ERROR, "", 0, "key=SECRET", None, info)

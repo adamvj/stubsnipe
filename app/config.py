@@ -9,20 +9,21 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", env_ignore_empty=True)
 
+    app_name: str = "StubSnipe"  # shown on every page and email
     demo_mode: bool = True
     database_url: str = "sqlite:///./stubsnipe.db"
     # Public origin of this deployment. Used in Stripe redirects and alert emails.
     app_base_url: str = "http://localhost:8080"
 
     enable_scheduler: bool = True
-    poll_interval_seconds: int = Field(default=60, ge=5)
+    # Unset means 60 seconds in demo mode and 15 minutes otherwise. Use `poll_seconds`.
+    poll_interval_seconds: int | None = Field(default=None, ge=5)
     watch_price_cents: int = Field(default=500, ge=50)
 
     # Required by POST /api/admin/poll-now outside demo mode.
     admin_token: SecretStr | None = None
 
-    seatgeek_client_id: SecretStr | None = None
-    ticketmaster_api_key: SecretStr | None = None
+    duffel_access_token: SecretStr | None = None
 
     stripe_secret_key: SecretStr | None = None
     stripe_webhook_secret: SecretStr | None = None
@@ -34,6 +35,10 @@ class Settings(BaseSettings):
     @property
     def base_url(self) -> str:
         return self.app_base_url.rstrip("/")
+
+    @property
+    def poll_seconds(self) -> int:
+        return self.poll_interval_seconds or (60 if self.demo_mode else 900)
 
     @property
     def simulated_checkout(self) -> bool:
@@ -54,6 +59,9 @@ class Settings(BaseSettings):
             raise ValueError(
                 "A live Stripe key also needs STRIPE_WEBHOOK_SECRET and RESEND_API_KEY"
             )
+        duffel = self.duffel_access_token.get_secret_value() if self.duffel_access_token else ""
+        if not duffel or duffel.startswith("duffel_test_"):
+            raise ValueError("A live Stripe key also needs a live DUFFEL_ACCESS_TOKEN")
         return self
 
 
@@ -85,6 +93,6 @@ def configure_logging(settings: Settings) -> None:
     logger.handlers = [handler]
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    # httpx logs full request URLs at INFO, and provider keys travel in the query string.
+    # httpx logs full request URLs at INFO. Provider URLs stay out of the logs.
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)

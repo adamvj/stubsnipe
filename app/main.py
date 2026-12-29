@@ -3,7 +3,7 @@
 import hmac
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
@@ -16,12 +16,26 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import Settings, configure_logging
 from app.db import Database
-from app.models import CheckoutResponse, Health, PollSummary, Watch, WatchCreate, WatchDetail
+from app.models import (
+    CheckoutResponse,
+    Health,
+    PollSummary,
+    Watch,
+    WatchCreate,
+    WatchDetail,
+    trip_dates,
+)
 from app.notifier import Notifier
 from app.payments import InvalidWebhook, Payments, PaymentsUnavailable
-from app.providers import ProviderRegistry, build_registry
-from app.providers.base import EventNotFound, ProviderError
-from app.providers.mock import DEMO_EVENTS
+from app.providers import build_provider
+from app.providers.base import (
+    FlightProvider,
+    ProviderError,
+    RouteNotFound,
+    cheapest_match,
+    hour_label,
+)
+from app.providers.mock import DEMO_ROUTES, MockProvider
 from app.watcher import Watcher
 
 templates = Jinja2Templates(directory=Path(__file__).parent / "templates")
@@ -35,7 +49,7 @@ router = APIRouter()
 class Services:
     settings: Settings
     db: Database
-    providers: ProviderRegistry
+    provider: FlightProvider | None
     notifier: Notifier
     payments: Payments
     watcher: Watcher
@@ -43,15 +57,15 @@ class Services:
 
 def build_services(settings: Settings) -> Services:
     db = Database(settings.database_url)
-    providers = build_registry(settings)
+    provider = build_provider(settings)
     notifier = Notifier(settings)
     return Services(
         settings=settings,
         db=db,
-        providers=providers,
+        provider=provider,
         notifier=notifier,
         payments=Payments(settings, db),
-        watcher=Watcher(db, providers, notifier),
+        watcher=Watcher(db, provider, notifier),
     )
 
 
@@ -68,7 +82,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             scheduler.add_job(
                 services.watcher.poll_all,
                 "interval",
-                seconds=settings.poll_interval_seconds,
+                seconds=settings.poll_seconds,
                 max_instances=1,
                 coalesce=True,
             )
@@ -78,7 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             scheduler.shutdown()
         services.db.close()
 
-    app = FastAPI(title="StubSnipe", lifespan=lifespan)
+    app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.services = services
     app.include_router(router)
     return app
@@ -130,7 +144,11 @@ def watch_page(request: Request, watch_id: str, services: ServicesDep):
             request, services, notice="That watch doesn't exist. Start a new one here.", status=404
         )
     snapshots = services.db.snapshots(watch_id)
-    demo_event = services.settings.demo_mode and watch.event_provider == "mock"
+    # The latest check decides what's true now. A failed search tells us nothing new.
+    latest = next((s for s in snapshots if s.status != "error"), None)
+    price_now = latest.observed_price if latest else None
+    if watch.status == "triggered":
+        price_now = watch.last_seen_price  # the price the alert was sent for
     return templates.TemplateResponse(
         request,
         "status.html",
@@ -138,8 +156,9 @@ def watch_page(request: Request, watch_id: str, services: ServicesDep):
             "settings": services.settings,
             "watch": watch,
             "snapshots": snapshots,
-            "chart": chart([s.observed_price for s in reversed(snapshots)], watch.target_price),
-            "can_simulate": demo_event and watch.status == "active",
+            "chart": chart([s.observed_price for s in reversed(snapshots)], watch.max_price),
+            "price_now": price_now,
+            "can_simulate": services.settings.demo_mode and watch.status == "active",
             "alert_subject": services.notifier.subject(watch) if watch.triggered_at else None,
             "alert_html": services.notifier.render_html(watch) if watch.triggered_at else None,
         },
@@ -161,32 +180,35 @@ def demo_checkout(watch: WatchDep, services: ServicesDep) -> RedirectResponse:
 
 @router.post("/api/watches", status_code=201)
 def create_watch(body: WatchCreate, services: ServicesDep) -> CheckoutResponse:
-    url = str(body.event_url)
-    resolved = services.providers.resolve(url)
-    if resolved is None:
-        raise HTTPException(422, "We can't track that link. " + _supported_links(services))
-    provider, external_id = resolved
+    provider = services.provider
+    if provider is None:
+        raise HTTPException(503, "Flight search isn't set up on this server")
     try:
-        event = provider.fetch(external_id)
-    except EventNotFound:
-        raise HTTPException(404, "We couldn't find that event. Check the link.") from None
+        offers = provider.search(body.query)
+    except RouteNotFound as exc:
+        raise HTTPException(404, str(exc)) from None
     except ProviderError:
-        raise HTTPException(502, "The ticket site didn't respond. Try again shortly.") from None
+        raise HTTPException(502, "Flight search didn't respond. Try again shortly.") from None
 
-    # Without a price there is nothing to compare, so don't take money for the watch.
-    if event.lowest_price is None and not services.payments.simulated:
+    # "Nothing fits yet" is what a watch is for. "No flights at all" is a watch that can't work.
+    if not offers:
         raise HTTPException(
-            422, "There's no live price for this event, so we can't watch it. You weren't charged."
+            422, "No flights are on sale for that route and date, so you weren't charged."
         )
 
     watch = services.db.create_watch(
-        event_provider=provider.name,
-        event_external_id=external_id,
-        event_name=event.event_name,
-        event_url=url,
-        venue=event.venue,
-        target_price=round(body.target_price, 2) or 0.01,
-        contact_email=body.contact_email,
+        provider=provider.name,
+        **asdict(body.query),
+        **body.model_dump(
+            include={
+                "nonstop_only",
+                "include_carry_on",
+                "earliest_depart_hour",
+                "latest_depart_hour",
+                "contact_email",
+            }
+        ),
+        max_price=round(body.max_price, 2) or 0.01,
     )
     return _checkout(watch, services)
 
@@ -263,49 +285,47 @@ def _checkout(watch: Watch, services: Services) -> CheckoutResponse:
     return CheckoutResponse(watch_id=watch.id, checkout_url=url)
 
 
-def _supported_links(services: Services) -> str:
-    settings = services.settings
-    options = []
-    if settings.demo_mode:
-        options.append("pick a demo event")
-    if settings.seatgeek_client_id:
-        options.append("paste a SeatGeek event page")
-    if settings.ticketmaster_api_key:
-        options.append("paste a Ticketmaster event page")
-    if not options:
-        return "No ticket sources are set up on this server."
-    text = " or ".join(options)
-    return f"{text[0].upper()}{text[1:]}."
-
-
 def _render_index(
     request: Request, services: Services, notice: str | None = None, status: int = 200
 ) -> HTMLResponse:
-    events = []
-    if mock := services.providers.mock:
-        for event in DEMO_EVENTS:
-            history = mock.history(event)
-            events.append(
-                {
-                    "name": event.name,
-                    "venue": event.venue,
-                    "url": event.url,
-                    "price": history[-1],
-                    "suggested_target": round(event.baseline * 0.8),
-                    "chart": chart(history),
-                }
-            )
     return templates.TemplateResponse(
         request,
         "index.html",
         {
             "settings": services.settings,
-            "events": events,
+            "presets": _presets(services.provider),
             "notice": notice,
-            "supported_links": _supported_links(services),
+            "today": datetime.now(UTC).date().isoformat(),
         },
         status_code=status,
     )
+
+
+def _presets(provider: FlightProvider | None) -> list[dict]:
+    """The clickable example routes. Demo mode only."""
+    if not isinstance(provider, MockProvider):
+        return []
+    presets = []
+    for route in DEMO_ROUTES:
+        query = route.preset(datetime.now(UTC).date())
+        history = provider.history(query, route.rules)
+        price = cheapest_match(provider.search(query), route.rules).lowest_price
+        presets.append(
+            {
+                "route": f"{route.origin} to {route.destination}",
+                "cities": route.cities,
+                "dates": trip_dates(query),
+                "rules": route.rules.labels,
+                "price": price,
+                "chart": chart(history),
+                "form": {
+                    **asdict(query),
+                    **asdict(route.rules),
+                    "max_price": round(price * 0.82),
+                },
+            }
+        )
+    return presets
 
 
 def chart(prices: list[float | None], target: float | None = None) -> dict | None:
@@ -347,6 +367,12 @@ def money(value: float | None) -> str:
     return f"${value:,.0f}" if value == int(value) else f"${value:,.2f}"
 
 
+def interval_label(seconds: int) -> str:
+    """every minute, every 15 minutes, every 45 seconds."""
+    count, unit = (seconds // 60, "minute") if seconds % 60 == 0 else (seconds, "second")
+    return f"every {unit}" if count == 1 else f"every {count} {unit}s"
+
+
 def utc_label(value: str) -> str:
     """Readable UTC time. The browser swaps in local time where JavaScript runs."""
     return datetime.fromisoformat(value).strftime("%b %d, %H:%M:%S UTC")
@@ -354,5 +380,7 @@ def utc_label(value: str) -> str:
 
 templates.env.filters["money"] = money
 templates.env.filters["utc_label"] = utc_label
+templates.env.filters["hour_label"] = hour_label
+templates.env.filters["interval"] = interval_label
 
 app = create_app()

@@ -8,15 +8,15 @@ StubSnipe is one FastAPI process. It serves the pages, the API and the Stripe we
 sequenceDiagram
     actor User
     participant API as FastAPI
-    participant DB as SQLite
+    participant DB as Database
     participant Stripe
     participant Job as Scheduler
-    participant Provider as Ticket provider
+    participant Flights as Flight provider
     participant Resend
 
     User->>API: POST /api/watches
-    API->>Provider: fetch(event)
-    Provider-->>API: name, venue, lowest price
+    API->>Flights: search(route, dates)
+    Flights-->>API: offers
     API->>DB: insert watch (pending_payment)
     API->>Stripe: create Checkout session
     API-->>User: checkout_url
@@ -24,47 +24,56 @@ sequenceDiagram
     Stripe->>API: signed webhook
     API->>DB: pending_payment to active
 
-    loop every 60 seconds
+    loop every 15 minutes
+        Job->>DB: end watches whose flights have departed
         Job->>DB: load active watches
-        Job->>Provider: fetch(event), once per event
-        Provider-->>Job: lowest price, or unknown
+        Job->>Flights: search, once per route and dates
+        Flights-->>Job: every offer
+        Job->>Job: drop offers that break a rule, take the cheapest
         Job->>DB: record snapshot
-        opt price at or below target
+        opt price within the limit
             Job->>DB: active to triggered
             Job->>Resend: send alert (idempotency key)
-            Resend-->>User: price-drop email
+            Resend-->>User: email naming the flight
             Job->>DB: set notified_at
         end
     end
 ```
 
-In demo mode the mock provider replaces the ticket site, `/demo/checkout/{id}` replaces Stripe, and the log replaces Resend. Everything else is the same code.
+In demo mode the mock provider replaces the flight source, `/demo/checkout/{id}` replaces Stripe, the log replaces Resend, and checks run every minute. Everything else is the same code.
 
 ## Modules
 
 | Module | Responsibility |
 | --- | --- |
 | `main.py` | Wiring, scheduler lifespan, routes |
-| `watcher.py` | Poll, compare, trigger, deliver |
+| `watcher.py` | Search, match, trigger, deliver |
 | `db.py` | Schema and every query, including the state transitions |
 | `payments.py` | Checkout sessions and webhook verification |
 | `notifier.py` | Alert content and sending |
-| `providers/` | One adapter per ticket source |
+| `providers/base.py` | The provider contract and the rule matching |
+| `providers/mock.py`, `providers/duffel.py` | One adapter per flight source |
 
-## Provider adapters
+## Providers and rules
 
 ```python
-class EventProvider(ABC):
-    def parse_url(self, url: str) -> str | None: ...
-    def fetch(self, external_id: str) -> PriceSnapshot: ...
+class FlightProvider(ABC):
+    def search(self, query: FlightQuery) -> list[Offer]: ...
+
+def cheapest_match(offers: list[Offer], rules: FlightRules) -> PriceSnapshot: ...
 ```
 
-`PriceSnapshot` holds the event name, the venue and `lowest_price: float | None`. To add a source, write one class and register it in `providers/__init__.py`.
+A provider only searches. It returns every offer for a route and dates, each with its price, legs, stops, departure times and whether a carry-on is included. `cheapest_match` then applies the customer's rules and picks the cheapest offer left. Keeping these apart has three benefits:
 
-- **User URLs are parsed, never fetched.** An adapter checks the hostname and extracts an id. Requests go only to hard-coded API hosts, so a pasted link can't be used to reach internal addresses.
-- **Errors carry no URLs.** API keys travel in query strings, so adapters raise short messages without them. `httpx` request logging is turned down, and the log formatter redacts known keys as a second layer.
-- **SeatGeek** supplies `stats.lowest_price`. Null means unknown.
-- **Ticketmaster's Discovery API is a catalog.** It has event metadata but no seat-level or resale listings. Its optional `priceRanges` field is a face-value range, not the cheapest ticket on sale, so the adapter ignores it and always reports an unknown price.
+- **Every source is filtered the same way.** An adapter can't apply a rule slightly differently.
+- **Watches share searches.** Ten customers on one route and date cost one search per cycle, even with different rules.
+- **The filter is a pure function,** so it is easy to test on its own.
+
+`PriceSnapshot.raw_status` records why there is no price. `no_match` means flights exist but break the rules, which is the normal state of a watch. `no_offers` means nothing is on sale, and a watch can't be bought in that case.
+
+To add a source, write one class and return it from `build_provider` in `providers/__init__.py`.
+
+**Duffel notes.** Only USD offers are used. A carry-on counts only if every flight includes one. Offers have no public booking page, so the alert links to the watch page. The agreement and search costs need settling before live use, as README.md explains.
 
 ## Watch states
 
@@ -72,8 +81,10 @@ class EventProvider(ABC):
 stateDiagram-v2
     [*] --> pending_payment
     pending_payment --> active: payment confirmed
-    active --> triggered: price at or below target
+    active --> triggered: a flight fits within the limit
+    active --> expired: departure date passed
     triggered --> [*]
+    expired --> [*]
 ```
 
 Each transition is a single `UPDATE ... WHERE status = <expected>`. If callers race, one matches the row and the rest change nothing. `cancelled` is reserved in the schema for refunds and has no route yet.
@@ -82,14 +93,16 @@ Each transition is a single `UPDATE ... WHERE status = <expected>`. If callers r
 
 | What happens | Result |
 | --- | --- |
-| Provider returns no price | `missing_price` snapshot. No trigger, last known price kept |
-| Provider times out or errors | `error` snapshot. Other watches carry on |
+| Cheap flight breaks a rule | Ignored before prices are compared |
+| No flight fits | `missing_price` snapshot. No trigger, last match kept |
+| Search times out or errors | `error` snapshot. Other watches carry on |
 | Two polls overlap | One wins the transition, one email |
+| A check finishes after the trigger | The flight named in the alert can't be overwritten |
 | Email fails | Watch stays `triggered` with `notified_at` empty. Retried each cycle for 23 hours |
 | Crash after sending, before recording it | The retry reuses its idempotency key, so Resend drops the repeat |
 | Stripe replays a webhook | The second one changes nothing |
 | Checkout is abandoned and reopened | The open session is reused, so nobody pays twice |
-| No price when a paid watch is created | Refused before checkout |
+| No flights on sale when a watch is created | Refused before checkout |
 
 The retry window sits just inside the 24 hours that Resend remembers idempotency keys.
 
@@ -97,15 +110,10 @@ The retry window sits just inside the 24 hours that Resend remembers idempotency
 
 **SQLite or Postgres.** SQLite needs no setup and suits a single instance. Cloud Run's disk is in memory, so it is wiped whenever an instance stops. Real payments need Postgres, set through `DATABASE_URL`. Queries use SQLAlchemy Core, so no code changes.
 
-**APScheduler or Celery or Cloud Scheduler.** An in-process job adds no infrastructure and is easy to follow. It also ties polling to the web process: on Cloud Run it needs one always-on instance with CPU always allocated. The next step up is Cloud Scheduler calling `POST /api/admin/poll-now`, which allows scaling to zero. Celery would make sense once one process can't get through all the events in a cycle.
+**APScheduler or Celery or Cloud Scheduler.** An in-process job adds no infrastructure and is easy to follow. It also ties polling to the web process: on Cloud Run it needs one always-on instance with CPU always allocated. The next step up is Cloud Scheduler calling `POST /api/admin/poll-now`, which allows scaling to zero. Celery would make sense once one process can't get through all the routes in a cycle.
 
 **Email or SMS.** A text is faster to notice. In the US, app-to-person texting from ordinary numbers requires A2P 10DLC brand and campaign registration, plus opt-out handling. Email needs one verified domain.
 
 **Server-rendered pages with Tailwind's browser build.** No Node toolchain and one container. The cost is styling compiled in the browser on each load. A build step producing a static stylesheet would be the first front-end improvement.
 
-## Known limits
-
-- Watch creation has no rate limiting.
-- There are no accounts. A watch link's random id is its only access control.
-- Refunds are made in the Stripe dashboard and don't cancel the watch.
-- A watch stays active after its event has passed.
+**Known limits.** There is no rate limiting on watch creation, no accounts (the watch link's random id is the only access control), no refunds, and no expiry when an event has passed.

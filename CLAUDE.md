@@ -1,6 +1,6 @@
 # StubSnipe
 
-Ticket price alerts. Customers pay $5 per watch and get one email when the lowest price reaches their target. README.md covers setup and deployment, ARCHITECTURE.md covers design.
+Flight alerts with strict rules. Customers pay $5 per watch and get one email when a flight fits every rule within their price limit. README.md covers setup and deployment, ARCHITECTURE.md covers design.
 
 ## Commands
 
@@ -13,13 +13,15 @@ Use `python -m` inside `.venv`. Without `--reload-dir app`, the reloader also wa
 
 ## Rules that must hold
 
-- **An unknown price is `None`, never `0`.** It is recorded as `missing_price` and can't trigger an alert.
+- **Filter first, then compare prices.** A cheap flight that breaks a rule must never trigger an alert or appear as the price. All matching goes through `cheapest_match` in `providers/base.py`.
+- **No match is `None`, never `0`.** It is recorded as `missing_price` and can't trigger an alert.
 - **One alert per watch.** State changes are single `UPDATE ... WHERE status = <expected>` statements in `db.py`. Don't split them into a read and a write.
-- **A paid alert is never dropped.** `notified_at` stays empty until the email is sent, and the watcher retries until then.
-- **Don't charge for a watch that can't be priced.**
-- **One failing event must not stop the others** in a polling cycle.
+- **A paid alert is never dropped.** `notified_at` stays empty until the email is sent, and the watcher retries for 23 hours.
+- **Don't charge for a route with no flights on sale.** "Nothing fits yet" is fine to sell.
+- **One failing search must not stop the others** in a polling cycle.
+- **Searches cost money.** Watches on the same route and dates share one search per cycle, and watches end after departure.
 - **Verify Stripe webhook signatures** against the raw request body.
-- **Keep secrets out of logs and errors.** Provider keys travel in query strings, so never log a request URL.
-- **Parse customer URLs, never fetch them.**
+- **Keep secrets out of logs and errors.** Never log a provider URL or header.
+- **The product name comes from `APP_NAME`.** Don't write it into templates or emails.
 
-Run the tests before committing. Add one for any change to triggering, payment or alert delivery.
+Run the tests before committing. Add one for any change to matching, triggering, payment or alert delivery.

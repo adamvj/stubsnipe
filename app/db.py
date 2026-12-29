@@ -4,6 +4,7 @@ import uuid
 from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import (
+    Boolean,
     CheckConstraint,
     Column,
     Float,
@@ -20,22 +21,31 @@ from sqlalchemy import (
 )
 
 from app.models import Snapshot, SnapshotStatus, Watch
+from app.providers.base import PriceSnapshot
 
 metadata = MetaData()
 
+# Named apart from the old ticket tables, so a database from that version still opens.
 watches = Table(
-    "watches",
+    "flight_watches",
     metadata,
     Column("id", Text, primary_key=True),
-    Column("event_provider", Text, nullable=False),
-    Column("event_external_id", Text, nullable=False),
-    Column("event_name", Text, nullable=False),
-    Column("event_url", Text, nullable=False),
-    Column("venue", Text),
-    Column("target_price", Float, CheckConstraint("target_price > 0"), nullable=False),
+    Column("provider", Text, nullable=False),
+    Column("origin", Text, nullable=False),
+    Column("destination", Text, nullable=False),
+    Column("depart_date", Text, nullable=False),
+    Column("return_date", Text),
+    Column("nonstop_only", Boolean, nullable=False),
+    Column("include_carry_on", Boolean, nullable=False),
+    Column("earliest_depart_hour", Integer),
+    Column("latest_depart_hour", Integer),
+    Column("max_price", Float, CheckConstraint("max_price > 0"), nullable=False),
     Column("contact_email", Text, nullable=False),
     Column("status", Text, nullable=False, index=True),
     Column("last_seen_price", Float),
+    # Describes the flight behind last_seen_price. Frozen once the watch triggers.
+    Column("matched_flight_summary", Text),
+    Column("booking_url", Text),
     Column("last_checked_at", Text),
     Column("triggered_at", Text),
     # Set once the alert is handed off. Triggered but not notified means "retry the email".
@@ -45,10 +55,10 @@ watches = Table(
 )
 
 price_snapshots = Table(
-    "price_snapshots",
+    "flight_price_snapshots",
     metadata,
     Column("id", Integer, primary_key=True, autoincrement=True),
-    Column("watch_id", Text, ForeignKey("watches.id"), nullable=False, index=True),
+    Column("watch_id", Text, ForeignKey("flight_watches.id"), nullable=False, index=True),
     Column("observed_price", Float),
     Column("observed_at", Text, nullable=False),
     Column("status", Text, nullable=False),
@@ -101,17 +111,28 @@ class Database:
         )
 
     def trigger(self, watch_id: str) -> bool:
-        """active -> triggered, if the last seen price meets the target.
+        """active -> triggered, if the last matching price is within budget.
 
         A NULL price never satisfies `<=` in SQL, so an unknown price cannot trigger.
         """
         return self._update(
             watches.c.id == watch_id,
             watches.c.status == "active",
-            watches.c.last_seen_price <= watches.c.target_price,
+            watches.c.last_seen_price <= watches.c.max_price,
             status="triggered",
             triggered_at=iso_utc(),
         )
+
+    def expire_departed(self) -> int:
+        """active -> expired once the departure date has passed in every time zone."""
+        cutoff = (datetime.now(UTC).date() - timedelta(days=1)).isoformat()
+        query = (
+            update(watches)
+            .where(watches.c.status == "active", watches.c.depart_date < cutoff)
+            .values(status="expired")
+        )
+        with self.engine.begin() as conn:
+            return conn.execute(query).rowcount
 
     def unsent_alerts(self, max_age: timedelta) -> list[Watch]:
         return self._watches(
@@ -125,19 +146,35 @@ class Database:
 
     # --- price history -----------------------------------------------------
 
-    def record_check(self, watch_id: str, price: float | None, status: SnapshotStatus) -> None:
-        """Append a snapshot. An unknown price leaves `last_seen_price` as it was."""
+    def record_check(self, watch_id: str, found: PriceSnapshot | None) -> None:
+        """Append a snapshot. `None` means the search failed.
+
+        Without a matching price, the last known match stays as it was. Only an active watch
+        is updated, so a late check can't change the flight an alert was sent for.
+        """
         now = iso_utc()
+        price = found.lowest_price if found else None
+        status: SnapshotStatus = "error"
+        if found:
+            status = "missing_price" if price is None else "ok"
         changes = {"last_checked_at": now}
         if price is not None:
-            changes["last_seen_price"] = price
+            changes |= {
+                "last_seen_price": price,
+                "matched_flight_summary": found.summary,
+                "booking_url": found.booking_url,
+            }
         with self.engine.begin() as conn:
             conn.execute(
                 insert(price_snapshots).values(
                     watch_id=watch_id, observed_price=price, observed_at=now, status=status
                 )
             )
-            conn.execute(update(watches).where(watches.c.id == watch_id).values(**changes))
+            conn.execute(
+                update(watches)
+                .where(watches.c.id == watch_id, watches.c.status == "active")
+                .values(**changes)
+            )
 
     def snapshots(self, watch_id: str, limit: int = 50) -> list[Snapshot]:
         """Most recent first."""
