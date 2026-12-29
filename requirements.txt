@@ -9,7 +9,7 @@ httpx==0.29.0
 stripe==17.2.0
 resend==2.61.2
 segno==1.6.6
-pillow==13.0.0.post1
+pillow==13.0.0
 tzdata==2026.6  # time zone names, which slim containers leave out
 psycopg[binary]==3.3.11  # only used when DATABASE_URL points at Postgres
 pytest==9.2.0
