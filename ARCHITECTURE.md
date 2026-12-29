@@ -93,12 +93,6 @@ Each transition is a single `UPDATE ... WHERE status = <expected>`. If callers r
 
 The retry window sits just inside the 24 hours that Resend remembers idempotency keys.
 
-## Additions to the original spec
-
-- **`notified_at` column.** With only `triggered`, an email that failed after the state change would be lost, and the customer had paid for it.
-- **Admin token on `poll-now` outside demo mode.** Otherwise anyone could run up provider API usage.
-- **Two routes:** `/demo/checkout/{id}`, the simulated payment step, and `/api/watches/{id}/checkout`, to resume an abandoned payment.
-
 ## Tradeoffs
 
 **SQLite or Postgres.** SQLite needs no setup and suits a single instance. Cloud Run's disk is in memory, so it is wiped whenever an instance stops. Real payments need Postgres, set through `DATABASE_URL`. Queries use SQLAlchemy Core, so no code changes.
@@ -109,4 +103,9 @@ The retry window sits just inside the 24 hours that Resend remembers idempotency
 
 **Server-rendered pages with Tailwind's browser build.** No Node toolchain and one container. The cost is styling compiled in the browser on each load. A build step producing a static stylesheet would be the first front-end improvement.
 
-**Known limits.** There is no rate limiting on watch creation, no accounts (the watch link's random id is the only access control), no refunds, and no expiry when an event has passed.
+## Known limits
+
+- Watch creation has no rate limiting.
+- There are no accounts. A watch link's random id is its only access control.
+- Refunds are made in the Stripe dashboard and don't cancel the watch.
+- A watch stays active after its event has passed.
