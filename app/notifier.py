@@ -1,14 +1,19 @@
-"""Alert emails through Resend, or the log when there is no key or in demo mode."""
+"""Emails through Resend, or the log when there is no key or in demo mode."""
 
+import base64
 import logging
 from html import escape
 
 import resend
 
 from app.config import Settings
-from app.models import Watch
+from app.models import Event, Guest
+from app.passes import qr_png
 
 logger = logging.getLogger("stubsnipe.notifier")
+
+QR_CID = "pass-qr"
+PAPERS = {"pink": "#FF7AB8", "yellow": "#F4F03A", "orange": "#FF9A3D", "blue": "#7CC8FF"}
 
 
 class Notifier:
@@ -18,63 +23,123 @@ class Notifier:
         if self._live:
             resend.api_key = settings.resend_api_key.get_secret_value()
 
-    def send_flight_alert(self, watch: Watch) -> None:
-        """Deliver the alert, or raise so the watcher can retry on the next cycle."""
-        subject = self.subject(watch)
-        if not self._live:
-            logger.info(
-                "[alert not emailed] to=%s subject=%r flight=%r",
-                watch.masked_email,
-                subject,
-                watch.matched_flight_summary,
+    # Each method raises if the send fails, so the caller can retry later.
+
+    def send_pass(self, event: Event, guest: Guest) -> None:
+        """Before the reveal. Says where in town, never the address."""
+        place = {
+            "confirmed": f"You're on the list for {event.title}",
+            "waitlisted": f"You're on the waitlist for {event.title}",
+        }[guest.status]
+        if guest.status == "confirmed":
+            body = (
+                f"<p {P}>{escape(event.neighborhood)}. Doors {escape(event.starts)}.</p>"
+                f"<p {P}>The address arrives by email {escape(event.reveals)}.</p>"
+                f"{_note(event)}{_button(self._pass_url(guest), 'See your pass')}"
             )
-            return
-        resend.Emails.send(
-            {
-                "from": self._settings.resend_from,
-                "to": [watch.contact_email],
-                "subject": subject,
-                "html": self.render_html(watch),
-            },
-            # If we crash after sending but before recording it, Resend drops the repeat.
-            {"idempotency_key": f"flight-alert/{watch.id}"},
+        else:
+            body = (
+                f"<p {P}>It's full right now. If the host gives you a place, we'll email your "
+                f"pass.</p>{_button(self._pass_url(guest), 'See where you stand')}"
+            )
+        key = f"pass/{guest.id}/{guest.pass_requested_at}"
+        self._send(guest.email, place, self._flyer(event, place, body), key)
+
+    def send_reveal(self, event: Event, guest: Guest) -> None:
+        subject = f"The address for {event.title}"
+        key = f"reveal/{guest.id}/{guest.pass_requested_at}"
+        html = self.render_reveal(event, guest, f"cid:{QR_CID}")
+        self._send(guest.email, subject, html, key, qr=qr_png(guest.qr_token))
+
+    def send_cancelled(self, event: Event, guest: Guest) -> None:
+        subject = f"{event.title} is cancelled"
+        body = f"<p {P}>It was set for {escape(event.starts)}. Your pass no longer works.</p>"
+        self._send(guest.email, subject, self._flyer(event, subject, body), f"cancel/{guest.id}")
+
+    def send_sign_in(self, email: str, token: str) -> None:
+        link = f"{self._settings.base_url}/sign-in/{token}"
+        name = self._settings.app_name
+        body = (
+            f"<p {P}>This link works once, for the next 15 minutes.</p>{_button(link, 'Sign in')}"
+            f"<p {SMALL}>If you didn't ask for this, you can ignore it.</p>"
         )
-        logger.info("Alert emailed for watch %s", watch.id)
+        html = self._flyer(None, f"Sign in to {name}", body)
+        if not self._live and not self._settings.demo_mode:
+            logger.info("[sign-in link not emailed] to=%s link=%s", mask(email), link)
+            return
+        self._send(email, f"Your sign-in link for {name}", html, f"sign-in/{token[:16]}")
 
-    @staticmethod
-    def subject(watch: Watch) -> str:
-        return f"{watch.route}, {watch.dates}: ${watch.last_seen_price:,.2f}"
+    def render_reveal(self, event: Event, guest: Guest, qr_src: str) -> str:
+        how = f"<p {P}>{escape(event.entry_instructions)}</p>" if event.entry_instructions else ""
+        body = (
+            f'<p style="margin:0 0 14px;padding:14px 16px;background:#0B0B0F;color:#ffffff;'
+            f'font-size:21px;line-height:1.35;font-weight:700">{escape(event.secret_address)}</p>'
+            f"{how}<p {P}>Doors {escape(event.starts)}.</p>{_note(event)}"
+            f'<img src="{qr_src}" width="240" height="240" alt="Your QR pass" '
+            f'style="display:block;margin:18px 0 10px;background:#ffffff">'
+            f"<p {P}><b>{escape(guest.name)}</b>, show this at the door. It works once, so don't "
+            f"share it.</p>{_button(self._pass_url(guest), 'Open your pass')}"
+        )
+        return self._flyer(event, event.title, body)
 
-    def render_html(self, watch: Watch) -> str:
-        link = watch.booking_url or f"{self._settings.base_url}/watch/{watch.id}"
-        label = "See this flight" if watch.booking_url else "View your watch"
-        rules = f"Your rules: {', '.join(watch.rules.labels)}." if watch.rules.labels else ""
+    def _pass_url(self, guest: Guest) -> str:
+        return f"{self._settings.base_url}/pass/{guest.qr_token}"
+
+    def _flyer(self, event: Event | None, title: str, body: str) -> str:
+        paper = PAPERS[event.paper if event else "yellow"]
         return f"""\
 <!doctype html>
-<html lang="en"><body style="margin:0;background:#BFE0F2">
-<div style="background:#BFE0F2;color:#1B1464;padding:28px 16px;\
-font-family:Helvetica,Arial,sans-serif">
-  <div style="max-width:520px;margin:0 auto;background:#ffffff">
-    <div style="height:9px;background:#D6246E"></div>
-    <div style="height:9px;background:#FF6A2B"></div>
-    <div style="height:9px;background:#FFB400"></div>
-    <div style="padding:28px">
-      <p style="margin:0 0 20px;font-weight:700">{escape(self._settings.app_name)}</p>
-      <h1 style="margin:0;font-size:24px;line-height:1.25">{escape(watch.route)}, \
-{escape(watch.dates)}</h1>
-      <p style="margin:14px 0 2px;font-size:52px;line-height:1.1;font-weight:800">\
-${watch.last_seen_price:,.2f}</p>
-      <p style="margin:0 0 18px;color:#514B8A">Total for one adult. Your limit was \
-${watch.max_price:,.2f}.</p>
-      <p style="margin:0 0 8px;line-height:1.5;font-weight:700">\
-{escape(watch.matched_flight_summary or "")}</p>
-      <p style="margin:0 0 24px;color:#514B8A">{escape(rules)}</p>
-      <a href="{escape(link)}" style="display:inline-block;background:#FF6A2B;color:#1B1464;\
-padding:14px 26px;font-weight:700;text-decoration:none;border-radius:99px">{label}</a>
-      <p style="margin:24px 0 0;font-size:13px;line-height:1.5;color:#514B8A">Fares change \
-quickly, so this one may already be gone. Check the price and bag allowance with the airline \
-before you pay. This watch is finished and won't email you again.</p>
-    </div>
+<html lang="en"><body style="margin:0;background:#0B0B0F">
+<div style="background:#0B0B0F;padding:28px 16px;font-family:Helvetica,Arial,sans-serif">
+  <div style="max-width:480px;margin:0 auto;padding:28px;background:{paper};color:#0B0B0F">
+    <p style="margin:0 0 20px;font-weight:700">{escape(self._settings.app_name)}</p>
+    <h1 style="margin:0 0 18px;font-size:34px;line-height:1.05">{escape(title)}</h1>
+    {body}
   </div>
 </div>
 </body></html>"""
+
+    def _send(
+        self, to: str, subject: str, html: str, idempotency_key: str, qr: bytes | None = None
+    ) -> None:
+        if not self._live:
+            logger.info("[not emailed] to=%s subject=%r", mask(to), subject)
+            return
+        message = {
+            "from": self._settings.resend_from,
+            "to": [to],
+            "subject": " ".join(subject.split()),
+            "html": html,
+        }
+        if qr:
+            # Attached and shown inline. Mail apps such as Gmail don't show data: images.
+            message["attachments"] = [
+                {
+                    "filename": "pass.png",
+                    "content": base64.b64encode(qr).decode(),
+                    "content_type": "image/png",
+                    "content_id": QR_CID,
+                }
+            ]
+        # If we crash after sending but before recording it, Resend drops the repeat.
+        resend.Emails.send(message, {"idempotency_key": idempotency_key})
+
+
+P = 'style="margin:0 0 12px;font-size:16px;line-height:1.5"'
+SMALL = 'style="margin:20px 0 0;font-size:13px;line-height:1.5"'
+
+
+def _button(link: str, label: str) -> str:
+    return (
+        f'<a href="{escape(link)}" style="display:inline-block;margin-top:8px;background:#0B0B0F;'
+        f'color:#ffffff;padding:14px 24px;font-weight:700;text-decoration:none">{label}</a>'
+    )
+
+
+def _note(event: Event) -> str:
+    return f"<p {P}>From the host: {escape(event.payment_note)}</p>" if event.payment_note else ""
+
+
+def mask(email: str) -> str:
+    name, _, domain = email.partition("@")
+    return f"{name[:1]}***@{domain}"

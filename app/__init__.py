@@ -1,1 +1,1 @@
-"""StubSnipe: flight alerts that follow strict rules."""
+"""StubSnipe: secret-address events, guest lists and door check-in."""

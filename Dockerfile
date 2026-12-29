@@ -14,5 +14,6 @@ COPY app ./app
 
 USER app
 EXPOSE 8080
-# One worker on purpose: the poller runs in-process, and a second worker would poll twice.
-CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080}"]
+# One worker on purpose: the reveal job runs in-process.
+# No access log, because pass and sign-in links are secrets that would show up in it.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8080} --no-access-log"]

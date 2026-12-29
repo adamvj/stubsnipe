@@ -1,6 +1,6 @@
 # StubSnipe
 
-Flight alerts with strict rules. Customers pay $5 per watch and get one email when a flight fits every rule within their price limit. README.md covers setup and deployment, ARCHITECTURE.md covers design.
+Guest lists for events with a secret address: RSVPs, a timed reveal by email, and single-use QR passes scanned from a phone's browser. Hosts pay $19 per event through Stripe. README.md covers setup and deployment, ARCHITECTURE.md covers design.
 
 ## Commands
 
@@ -13,25 +13,26 @@ Use `python -m` inside `.venv`. Without `--reload-dir app`, the reloader also wa
 
 ## Rules that must hold
 
-- **Filter first, then compare prices.** A cheap flight that breaks a rule must never trigger an alert or appear as the price. All matching goes through `cheapest_match` in `providers/base.py`.
-- **No match is `None`, never `0`.** It is recorded as `missing_price` and can't trigger an alert.
-- **One alert per watch.** State changes are single `UPDATE ... WHERE status = <expected>` statements in `db.py`. Don't split them into a read and a write.
-- **A paid alert is never dropped.** `notified_at` stays empty until the email is sent, and the watcher retries for 23 hours.
-- **Don't charge for a route with no flights on sale.** "Nothing fits yet" is fine to sell.
-- **One failing search must not stop the others** in a polling cycle.
-- **Searches cost money.** Watches on the same route and dates share one search per cycle, and watches end after departure.
-- **Verify Stripe webhook signatures** against the raw request body.
-- **Keep secrets out of logs and errors.** Never log a provider URL or header.
-- **The product name comes from `APP_NAME`.** Don't write it into templates or emails.
+- **The address never leaves early.** Only confirmed or checked-in guests see it, and only once `reveal_at` has passed. The server decides, never the page.
+- **Public pages get a `PublicEvent`, never an `Event`.**
+- **A pass goes to its owner's inbox and nowhere else.** An RSVP response has `pass_url` only in demo mode. The door list holds hashes.
+- **A pass works once.** `Database.check_in` is a single conditional `UPDATE`. Don't split it into a read and a write.
+- **The same `scan_id` is a retry, not a second entry.**
+- **RSVPs take turns.** `Database.rsvp` writes to the event's row before it counts. Keep that first.
+- **An email is owed until it's sent.** Set the `*_sent_at` column only after sending.
+- **Load events through `own_event`,** so hosts can't reach each other's.
+- **Never log a pass, a sign-in link or an address.** Log guest IDs.
+- **Always verify Stripe's signature.**
+- **Don't claim passes can't be shared.** Each one works once. That's the promise.
+- **The product name comes from `APP_NAME`.**
 
 ## The look
 
-The site is painted like a 1970s airliner: white fuselage, magenta, tangerine and marigold stripes, indigo text, sky blue behind.
+Photocopied flyers on colored paper, stuck to a dark wall. The address is blacked out until the reveal.
 
-- On the landing page each window is a flight. A broken rule pulls its shade down and says why.
-- On the watch page, price is altitude. The plane comes down as the price falls, and the marigold strip is everything within the customer's limit.
-- Shrikhand is for headings, prices and buttons. Schibsted Grotesk is for everything else.
-- Colors live at the top of `static/site.css`. The alert email in `notifier.py` repeats them, because email can't use a stylesheet.
-- `home.js` copies the rules in `providers/base.py` for display. Change both together.
+- League Gothic is for titles, big numbers and main buttons. Schibsted Grotesk is for everything else.
+- Green and red mean "let them in" and "don't". Don't use them for anything else.
+- Colors live at the top of `static/site.css`. The emails in `notifier.py` repeat them, because email can't use a stylesheet.
+- Title sizes are set in `templates/_flyer.html` and repeated in `static/app.js` for the live preview.
 
-Run the tests before committing. Add one for any change to matching, triggering, payment or alert delivery.
+Run the tests before committing. Add one for any change to RSVPs, the reveal, passes, the door, payment or sign-in.

@@ -12,21 +12,21 @@ class Settings(BaseSettings):
     app_name: str = "StubSnipe"  # shown on every page and email
     demo_mode: bool = True
     database_url: str = "sqlite:///./stubsnipe.db"
-    # Public origin of this deployment. Used in Stripe redirects and alert emails.
+    # Public origin of this deployment. Used in Stripe redirects and emails.
     app_base_url: str = "http://localhost:8080"
 
     enable_scheduler: bool = True
-    # Unset means 60 seconds in demo mode and 15 minutes otherwise. Use `poll_seconds`.
-    poll_interval_seconds: int | None = Field(default=None, ge=5)
-    watch_price_cents: int = Field(default=500, ge=50)
+    # How often reveals are checked and emails are sent or retried.
+    job_interval_seconds: int = Field(default=60, ge=5)
+    # The price shown on the site. Checkout refuses to start if STRIPE_PRICE_ID disagrees.
+    event_price_cents: int = Field(default=1900, ge=50)
 
-    # Required by POST /api/admin/poll-now outside demo mode.
+    # Required by POST /api/admin/run-now outside demo mode.
     admin_token: SecretStr | None = None
-
-    duffel_access_token: SecretStr | None = None
 
     stripe_secret_key: SecretStr | None = None
     stripe_webhook_secret: SecretStr | None = None
+    stripe_price_id: str | None = None
 
     resend_api_key: SecretStr | None = None
     # Resend's shared test sender. It only delivers to your own Resend account address.
@@ -37,31 +37,25 @@ class Settings(BaseSettings):
         return self.app_base_url.rstrip("/")
 
     @property
-    def poll_seconds(self) -> int:
-        return self.poll_interval_seconds or (60 if self.demo_mode else 900)
-
-    @property
-    def simulated_checkout(self) -> bool:
+    def simulated_billing(self) -> bool:
         """Fake the payment step only in demo mode, and only when Stripe isn't configured."""
         return self.demo_mode and self.stripe_secret_key is None
 
     @model_validator(mode="after")
     def refuse_to_charge_without_delivering(self) -> "Settings":
-        """Fail at startup rather than take real money for alerts that can't be sent."""
+        """Fail at startup rather than take real money for passes that can't be sent."""
         key = self.stripe_secret_key.get_secret_value() if self.stripe_secret_key else ""
         if not key.startswith(("sk_live_", "rk_live_")):
             return self
         if self.demo_mode:
             raise ValueError(
-                "DEMO_MODE=true only logs alerts; do not combine it with a live Stripe key"
+                "DEMO_MODE=true only logs emails; do not combine it with a live Stripe key"
             )
-        if not (self.stripe_webhook_secret and self.resend_api_key):
+        if not (self.stripe_webhook_secret and self.stripe_price_id and self.resend_api_key):
             raise ValueError(
-                "A live Stripe key also needs STRIPE_WEBHOOK_SECRET and RESEND_API_KEY"
+                "A live Stripe key also needs STRIPE_WEBHOOK_SECRET, STRIPE_PRICE_ID "
+                "and RESEND_API_KEY"
             )
-        duffel = self.duffel_access_token.get_secret_value() if self.duffel_access_token else ""
-        if not duffel or duffel.startswith("duffel_test_"):
-            raise ValueError("A live Stripe key also needs a live DUFFEL_ACCESS_TOKEN")
         return self
 
 
@@ -93,6 +87,3 @@ def configure_logging(settings: Settings) -> None:
     logger.handlers = [handler]
     logger.setLevel(logging.INFO)
     logger.propagate = False
-    # httpx logs full request URLs at INFO. Provider URLs stay out of the logs.
-    logging.getLogger("httpx").setLevel(logging.WARNING)
-    logging.getLogger("httpcore").setLevel(logging.WARNING)

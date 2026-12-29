@@ -1,129 +1,131 @@
 # Architecture
 
-StubSnipe is one FastAPI process. It serves the pages, the API and the Stripe webhook, and runs the polling job on a background thread.
+StubSnipe is one FastAPI process. It serves the pages, the API and the Stripe webhook, and runs a job every minute that reveals addresses and sends email.
 
 ## Flow
 
 ```mermaid
 sequenceDiagram
-    actor User
-    participant API as FastAPI
+    actor Host
+    actor Guest
+    participant App as FastAPI
     participant DB as Database
     participant Stripe
-    participant Job as Scheduler
-    participant Flights as Flight provider
+    participant Job as Every minute
     participant Resend
 
-    User->>API: POST /api/watches
-    API->>Flights: search(route, dates)
-    Flights-->>API: offers
-    API->>DB: insert watch (pending_payment)
-    API->>Stripe: create Checkout session
-    API-->>User: checkout_url
-    User->>Stripe: pay $5
-    Stripe->>API: signed webhook
-    API->>DB: pending_payment to active
+    Host->>App: POST /api/events
+    App->>DB: save as pending_payment
+    Host->>Stripe: pay $19
+    Stripe->>App: signed webhook
+    App->>DB: pending_payment to live
 
-    loop every 15 minutes
-        Job->>DB: end watches whose flights have departed
-        Job->>DB: load active watches
-        Job->>Flights: search, once per route and dates
-        Flights-->>Job: every offer
-        Job->>Job: drop offers that break a rule, take the cheapest
-        Job->>DB: record snapshot
-        opt price within the limit
-            Job->>DB: active to triggered
-            Job->>Resend: send alert (idempotency key)
-            Resend-->>User: email naming the flight
-            Job->>DB: set notified_at
-        end
+    Guest->>App: RSVP
+    App->>DB: confirmed if there's room, else waitlisted
+    App->>Resend: pass link, no address
+    Resend-->>Guest: pass
+
+    Job->>DB: which events are due?
+    loop each confirmed guest without the address
+        Job->>Resend: address and QR code (idempotency key)
+        Resend-->>Guest: email
+        Job->>DB: set reveal_sent_at
     end
-```
 
-In demo mode the mock provider replaces the flight source, `/demo/checkout/{id}` replaces Stripe, the log replaces Resend, and checks run every minute. Everything else is the same code.
+    Guest->>Host: shows QR code
+    Host->>App: POST checkin
+    App->>DB: confirmed to checked_in, if still confirmed
+    App-->>Host: green, or red and why
+```
 
 ## Modules
 
 | Module | Responsibility |
 | --- | --- |
-| `main.py` | Wiring, scheduler lifespan, routes |
-| `watcher.py` | Search, match, trigger, deliver |
-| `db.py` | Schema and every query, including the state transitions |
-| `payments.py` | Checkout sessions and webhook verification |
-| `notifier.py` | Alert content and sending |
+| `main.py` | Wiring, scheduler lifespan, routes, who may see what |
+| `events.py` | RSVPs, the reveal job, the email queue, the door |
+| `db.py` | Schema and every query, including the state changes |
+| `accounts.py` | Host sessions and single-use sign-in links |
+| `payments.py` | Checkout and webhooks |
+| `passes.py` | QR codes and pass hashes |
+| `notifier.py` | Email content and sending |
+| `models.py` | Validated input and output, event times |
 | `templates/`, `static/` | Pages, styles, scripts and fonts |
-| `providers/base.py` | The provider contract and the rule matching |
-| `providers/mock.py`, `providers/duffel.py` | One adapter per flight source |
 
-## Providers and rules
-
-```python
-class FlightProvider(ABC):
-    def search(self, query: FlightQuery) -> list[Offer]: ...
-
-def cheapest_match(offers: list[Offer], rules: FlightRules) -> PriceSnapshot: ...
-```
-
-A provider only searches. It returns every offer for a route and dates, each with its price, legs, stops, departure times and whether a carry-on is included. `cheapest_match` then applies the customer's rules and picks the cheapest offer left. Keeping these apart has three benefits:
-
-- **Every source is filtered the same way.** An adapter can't apply a rule slightly differently.
-- **Watches share searches.** Ten customers on one route and date cost one search per cycle, even with different rules.
-- **The filter is a pure function,** so it is easy to test on its own.
-
-`PriceSnapshot.raw_status` records why there is no price. `no_match` means flights exist but break the rules, which is the normal state of a watch. `no_offers` means nothing is on sale, and a watch can't be bought in that case.
-
-To add a source, write one class and return it from `build_provider` in `providers/__init__.py`.
-
-**Duffel notes.** Only USD offers are used. A carry-on counts only if every flight includes one. Offers have no public booking page, so the alert links to the watch page. The agreement and search costs need settling before live use, as README.md explains.
-
-## Watch states
+## Guest states
 
 ```mermaid
 stateDiagram-v2
-    [*] --> pending_payment
-    pending_payment --> active: payment confirmed
-    active --> triggered: a flight fits within the limit
-    active --> expired: departure date passed
-    triggered --> [*]
-    expired --> [*]
+    [*] --> confirmed: RSVP with room
+    [*] --> waitlisted: RSVP when full
+    waitlisted --> confirmed: host promotes
+    confirmed --> checked_in: scanned
+    confirmed --> cancelled: can't come
+    waitlisted --> cancelled: can't come
+    cancelled --> confirmed: RSVPs again
+    cancelled --> waitlisted: RSVPs again, full
 ```
 
-Each transition is a single `UPDATE ... WHERE status = <expected>`. If callers race, one matches the row and the rest change nothing. `cancelled` is reserved in the schema for refunds and has no route yet.
+## Rules under concurrency
 
-## Failure cases
-
-| What happens | Result |
+| Rule | How it holds |
 | --- | --- |
-| Cheap flight breaks a rule | Ignored before prices are compared |
-| No flight fits | `missing_price` snapshot. No trigger, last match kept |
-| Search times out or errors | `error` snapshot. Other watches carry on |
-| Two polls overlap | One wins the transition, one email |
-| A check finishes after the trigger | The flight named in the alert can't be overwritten |
-| Email fails | Watch stays `triggered` with `notified_at` empty. Retried each cycle for 23 hours |
-| Crash after sending, before recording it | The retry reuses its idempotency key, so Resend drops the repeat |
-| Stripe replays a webhook | The second one changes nothing |
-| Checkout is abandoned and reopened | The open session is reused, so nobody pays twice |
-| No flights on sale when a watch is created | Refused before checkout |
+| Never more RSVPs confirmed than capacity | Each RSVP starts by writing to its event's row, so RSVPs for one event take turns. The count and the insert happen in that same transaction |
+| A pass lets in one person | One `UPDATE` that only matches while the guest is `confirmed`. If two phones scan together, one row changes and the other phone sees `already_scanned` |
+| A lost reply doesn't turn a guest away | Every scan carries a `scan_id`. The same ID again is a retry and stays green. A new ID is a second attempt and goes red |
+| Everyone gets the address, once | `reveal_sent_at` stays empty until the email is accepted, and failures are retried for 23 hours. Resend drops repeats by idempotency key |
+| Two hosts' devices can't promote one guest twice | The `UPDATE` only matches while the guest is `waitlisted`. If it misses, the next in line is tried |
+| Paying twice is safe | An open checkout is reused, and going live only matches `pending_payment` |
 
-The retry window sits just inside the 24 hours that Resend remembers idempotency keys.
+A host can promote beyond capacity on purpose, to cover no-shows.
+
+## Keeping the address secret
+
+- **Public pages are built from `PublicEvent`,** which has no field for the address, the instructions or the payment note. A test fails if anyone adds a field.
+- **The pass page checks the clock and the guest's status on the server.** Before the reveal, the address isn't in the page at all.
+- **The blacked-out bars are the same for every event,** so their length gives nothing away.
+- **The pass is only ever sent by email.** If RSVPs returned it, anyone could type a friend's address and get their pass.
+- **Someone else's event returns 404,** the same as one that doesn't exist.
+- **Links are secrets.** Pages send no referrer to other sites, and the server keeps no access log. Cloud Run's own request log does record paths, and only the project's members can read it.
+
+## The door
+
+The server decides who gets in. To keep working without a signal, the page also holds a list of names, statuses and SHA-256 hashes of passes. The hashes can check a pass but can't be turned back into one.
+
+1. Each scan is sent to the server, with a 4 second limit.
+2. If there's no answer, the phone checks its own list, marks the guest as inside and queues the scan. The queue survives a reload or an expired sign-in.
+3. When the signal returns, the queue is sent with the original `scan_id`s.
+4. If the server had already let that guest in elsewhere, the phone says so by name.
+
+The page has to be opened while online. The list refreshes every 8 seconds.
+
+## Accounts and payment
+
+- **An email address alone never signs anyone in.** Hosts open a single-use link that lasts 15 minutes. The link shows a button, because mail scanners open links by themselves. Tokens are stored as hashes.
+- **Webhooks are verified** against Stripe's signature. Coming back from Stripe also checks the payment directly, so hosts don't wait for the webhook.
+- **The price is checked** against `STRIPE_PRICE_ID`, so the site can't show one price and charge another.
+
+## Additions to the brief
+
+- Columns: `timezone` and `paper` on events, `scan_id` on guests, and send times for the pass and cancellation emails.
+- Editing before the reveal. Guests are emailed only if something on their pass changed.
+- Cancelling an event, which emails everyone.
+- Guests can give up their place.
 
 ## Tradeoffs
 
-**SQLite or Postgres.** SQLite needs no setup and suits a single instance. Cloud Run's disk is in memory, so it is wiped whenever an instance stops. Real payments need Postgres, set through `DATABASE_URL`. Queries use SQLAlchemy Core, so no code changes.
+**SQLite or Postgres.** SQLite needs no setup and suits the demo. Cloud Run's disk is wiped whenever an instance stops, so real events need Postgres. The tests pass on both.
 
-**APScheduler or Celery or Cloud Scheduler.** An in-process job adds no infrastructure and is easy to follow. It also ties polling to the web process: on Cloud Run it needs one always-on instance with CPU always allocated. The next step up is Cloud Scheduler calling `POST /api/admin/poll-now`, which allows scaling to zero. Celery would make sense once one process can't get through all the routes in a cycle.
+**In-process job or a queue.** One process is easy to run and follow, but it must stay awake. A reveal can be up to a minute late, plus the time to send. Emails go out one at a time, so split them into batches before taking on events with thousands of guests.
 
-**Email or SMS.** A text is faster to notice. In the US, app-to-person texting from ordinary numbers requires A2P 10DLC brand and campaign registration, plus opt-out handling. Email needs one verified domain.
+**Paying hosts directly or staying out of it.** Handling cover charges would mean Stripe Connect, payouts and refunds. A payment note avoids all of that.
 
-**Hand-written CSS or a framework.** Pages are Jinja templates with one stylesheet and two small scripts, all served from `app/static`. There is no build step, and no page loads code, styles or fonts from another site, which matters on a page that leads to payment. File URLs carry a content hash, so a deploy never shows a stale stylesheet.
-
-**Rules in two languages.** The landing page applies a visitor's rules to example flights in the browser, so the window shades respond instantly. That repeats `FlightRules.allow` in `home.js`. It is display only: the server decides every real match.
+**Hand-written CSS or a framework.** One stylesheet, no build step, and nothing loaded from other sites.
 
 ## Known limits
 
-- Watch creation has no rate limiting.
-- There are no accounts. A watch link's random id is its only access control.
-- Refunds are made in the Stripe dashboard and don't cancel the watch.
-- A fare rule can only check what the provider reports. There is no separate "basic economy" filter, and some basic fares do include a carry-on.
-- Searches are for one adult in economy.
-- The tables have no migrations. A schema change needs one before it reaches a database with paid watches.
+- RSVPs have no rate limit and take a place before the email is proved real, so someone could fill a list with made-up addresses.
+- Hosts share one sign-in between door phones. There's no separate login for door staff.
+- Cancelling doesn't refund the host.
+- Guest data isn't deleted automatically after an event.
+- The tables have no migrations. A schema change needs one before it reaches a database with customers.

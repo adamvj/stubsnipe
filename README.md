@@ -1,22 +1,26 @@
 # StubSnipe
 
-Flight alerts that follow your rules. Say what you'd actually book (nonstop only, carry-on included, leaving between certain hours, under a set price) and get one email when a flight fits. Each watch costs $5, once.
+Runs the guest list for events with a secret address. A host puts up a flyer, people RSVP, and confirmed guests are emailed the address two hours before doors. At the door, any phone's browser scans their passes. Hosts pay $19 per event. Guests pay nothing.
 
 **Site:** <https://stubsnipe-579935012670.us-central1.run.app/>
-Currently in preview, with simulated flights. Nothing is charged and no email is sent.
+This is a preview. Nothing is charged and no email is sent.
 
-## Why strict rules
+## How a night works
 
-Free fare alerts track the cheapest ticket on a route. That ticket is often one you wouldn't take: a 5:30 AM departure, a connection, or a fare with no carry-on. StubSnipe removes every flight that breaks a rule before it looks at prices, so an alert always means a flight you said yes to in advance.
+1. **The host makes a flyer:** name, part of town, time, guest limit and the hidden address.
+2. **They pay $19** and the event goes live at its own link.
+3. **Guests RSVP.** Each one is emailed a private pass. When the event is full, the next person joins a waitlist, and the host chooses when to let them in.
+4. **The address goes out** by email, on time, to confirmed guests only.
+5. **The door scans passes.** Green means let them in. Red means don't, and says why. A second scan of the same pass shows when it was first used.
 
-## How it works
+The host can add a payment note, such as a Venmo name. StubSnipe never handles that money.
 
-1. The customer enters a route, dates, rules, a top price and an email address.
-2. Stripe Checkout takes the payment, and Stripe's signed webhook activates the watch.
-3. The app searches on a schedule, drops flights that break a rule, and records the cheapest one left.
-4. When that price is within the limit, it sends one email naming the flight, and the watch ends.
+## What it can't do
 
-Prices are totals for one adult in economy. Nonstop and carry-on rules apply to both directions of a round trip. The departure window applies to the outbound flight. A watch also ends once its departure date has passed.
+- **Stop someone handing over an unused pass.** Each pass works once, whoever holds it. That's why the door screen shows the guest's name in large type, so staff can ask for it.
+- **Keep the address secret after the reveal.** Any confirmed guest can pass it on.
+- **Catch everything while phones are offline.** Two phones without a signal could each let in the same pass. StubSnipe tells the host once they reconnect.
+- **Refund a host.** Cancelling an event doesn't return the $19. Refunds are made in Stripe.
 
 ## Run it locally
 
@@ -29,25 +33,13 @@ cp .env.example .env
 python -m uvicorn app.main:app --reload --reload-dir app --port 8080
 ```
 
-Open <http://localhost:8080>. The default `.env` uses demo mode, which needs no API keys: three routes with simulated flights, simulated checkout, and alerts written to the log. **Simulate Price Drop** on a watch page runs the real matching and alert code.
+Open <http://localhost:8080> and choose **Open the demo**. You get your own event with one guest inside, one on the list and one waiting. Payment is simulated and emails go to the log. Then:
+
+1. Choose **Reveal Address Now (Demo)**.
+2. Choose **Open the door** and tap **Maya Chen**. The screen goes green.
+3. Tap her again. It goes red.
 
 Run the tests with `python -m pytest`.
-
-## Flight data
-
-| Source | Status |
-| --- | --- |
-| Simulated flights | Built in, used in demo mode |
-| [Duffel](https://duffel.com) | Adapter included. Used when `DEMO_MODE=false` and `DUFFEL_ACCESS_TOKEN` is set |
-| Amadeus Self-Service | Not available. Amadeus closed it on July 17, 2026 |
-
-**Settle these with Duffel before using a live token:**
-
-- **Permission.** Its services agreement rules out metasearch use and is written for apps that book flights through it. Alerts without booking may not be allowed, so get a written answer.
-- **Cost.** Searches beyond 1,500 per booking cost $0.005 each. Checking one route every 15 minutes is 96 searches a day, or about $0.48. A $5 watch would cover roughly 10 days. Watches on the same route and dates share one search, and `POLL_INTERVAL_SECONDS` sets how often it runs.
-- **Volume.** Duffel can suspend accounts that stay over that search ratio.
-
-Another source needs one class with a `search` method. See [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## Configuration
 
@@ -55,18 +47,18 @@ Set these in `.env` locally, or as environment variables in production. [.env.ex
 
 | Variable | Needed in production | Purpose |
 | --- | --- | --- |
-| `DEMO_MODE` | `false` | Turns off simulated flights and checkout |
+| `DEMO_MODE` | `false` | Turns off practice events and simulated payment |
 | `APP_NAME` | No, default `StubSnipe` | Name shown on every page and email |
 | `APP_BASE_URL` | Yes | Public address, used in Stripe redirects and emails |
 | `DATABASE_URL` | Yes | Postgres connection string |
-| `DUFFEL_ACCESS_TOKEN` | Yes | Flight searches |
-| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Yes | Payments |
-| `RESEND_API_KEY`, `RESEND_FROM` | Yes | Alert emails, from a domain you've verified |
-| `ADMIN_TOKEN` | Yes | Protects `POST /api/admin/poll-now` |
-| `POLL_INTERVAL_SECONDS` | No | Time between checks. Default 900, or 60 in demo mode |
-| `WATCH_PRICE_CENTS` | No, default 500 | Price of a watch |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET` | Yes | Payment |
+| `STRIPE_PRICE_ID` | Yes | The one-time price hosts pay |
+| `EVENT_PRICE_CENTS` | No, default 1900 | The price shown on the site. Checkout refuses to start if Stripe's price differs |
+| `RESEND_API_KEY`, `RESEND_FROM` | Yes | Passes, addresses and sign-in links, from a domain you've verified |
+| `ADMIN_TOKEN` | Yes | Protects `POST /api/admin/run-now` |
+| `JOB_INTERVAL_SECONDS` | No, default 60 | Time between checks for addresses to reveal and emails to send |
 
-The app won't start with a live Stripe key if demo mode is on, if the webhook secret or Resend key is missing, or if the Duffel token is missing or a test token.
+The app won't start with a live Stripe key if demo mode is on, or if the webhook secret, price ID or Resend key is missing.
 
 ## Deploy the preview
 
@@ -79,15 +71,17 @@ gcloud run deploy stubsnipe \
   --set-env-vars "DEMO_MODE=true,APP_BASE_URL=https://stubsnipe-579935012670.us-central1.run.app"
 ```
 
-It scales to zero when idle, which resets its watches.
+It scales to zero when idle, which resets its data.
 
 ## Deploy to production
 
 StubSnipe runs on Google Cloud Run with a Postgres database such as Cloud SQL.
 
-1. **Create the database.** Don't use SQLite here. Cloud Run's disk is in memory, so a restart would erase watches people have paid for.
-2. **Store the secrets** in Secret Manager under the names below, and give the service's account the Secret Manager Secret Accessor role. For Cloud SQL, the database URL looks like `postgresql+psycopg://USER:PASSWORD@/DB?host=/cloudsql/PROJECT:REGION:INSTANCE`, and the account also needs the Cloud SQL Client role.
-3. **Deploy:**
+1. **Create the database.** Don't use SQLite here. Cloud Run's disk is in memory, so a restart would erase every guest list.
+2. **Set up Stripe.** Create a product with a one-time price of $19 and copy its price ID.
+3. **Set up Resend** and verify the domain you'll send from.
+4. **Store the secrets** in Secret Manager under the names below, and give the service's account the Secret Manager Secret Accessor role. For Cloud SQL, the database URL looks like `postgresql+psycopg://USER:PASSWORD@/DB?host=/cloudsql/PROJECT:REGION:INSTANCE`, and the account also needs the Cloud SQL Client role.
+5. **Deploy:**
 
    ```bash
    gcloud run deploy stubsnipe \
@@ -96,24 +90,39 @@ StubSnipe runs on Google Cloud Run with a Postgres database such as Cloud SQL.
      --allow-unauthenticated \
      --min-instances 1 --max-instances 1 --no-cpu-throttling \
      --add-cloudsql-instances PROJECT:REGION:INSTANCE \
-     --set-env-vars "DEMO_MODE=false,APP_BASE_URL=https://YOUR_DOMAIN,RESEND_FROM=StubSnipe <alerts@YOUR_DOMAIN>" \
-     --set-secrets "DATABASE_URL=database-url:latest,DUFFEL_ACCESS_TOKEN=duffel-access-token:latest,STRIPE_SECRET_KEY=stripe-secret-key:latest,STRIPE_WEBHOOK_SECRET=stripe-webhook-secret:latest,RESEND_API_KEY=resend-api-key:latest,ADMIN_TOKEN=admin-token:latest"
+     --set-env-vars "DEMO_MODE=false,APP_BASE_URL=https://YOUR_DOMAIN,STRIPE_PRICE_ID=price_...,RESEND_FROM=StubSnipe <door@YOUR_DOMAIN>" \
+     --set-secrets "DATABASE_URL=database-url:latest,STRIPE_SECRET_KEY=stripe-secret-key:latest,STRIPE_WEBHOOK_SECRET=stripe-webhook-secret:latest,RESEND_API_KEY=resend-api-key:latest,ADMIN_TOKEN=admin-token:latest"
    ```
 
-   One instance stays on with CPU always allocated, because price checks run inside the web process. This is billed around the clock.
+   One instance has to stay on with CPU always allocated. The reveal runs inside the web process, so a sleeping server would miss it. This is billed around the clock.
 
-4. **Add the Stripe webhook** at `https://YOUR_DOMAIN/webhook/stripe` for `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
-5. **Test it with Stripe and Duffel test keys first.** Buy a watch with a high limit and no rules. It should trigger on the first check and send the email.
+6. **Add the Stripe webhook** at `https://YOUR_DOMAIN/webhook/stripe` for `checkout.session.completed` and `checkout.session.async_payment_succeeded`.
+7. **Rehearse with Stripe test keys:** pay for an event, RSVP from another email address, wait for a reveal, then scan that pass with a phone.
 
 ## API
 
-| Route | What it does |
-| --- | --- |
-| `POST /api/watches` | Create a watch, returns `{watch_id, checkout_url}` |
-| `GET /api/watches/{id}` | Status, matched flight and recent prices |
-| `POST /api/watches/{id}/checkout` | Return to an unfinished checkout |
-| `POST /webhook/stripe` | Activate a watch after payment |
-| `POST /api/admin/poll-now` | Check every active watch now. Send `ADMIN_TOKEN` as `X-Admin-Token` |
-| `GET /health` | Health check |
+Host routes need a signed-in host and only ever reach their own events.
 
-Demo mode adds `GET /demo/checkout/{id}` and `POST /api/demo/drop-price/{id}`. Both return 404 in production.
+| Route | Who | What it does |
+| --- | --- | --- |
+| `POST /api/sign-in`, `POST /api/sign-out` | Host | Email a sign-in link, end the session |
+| `POST /api/events` | Host | Save a flyer, not live yet |
+| `GET /api/events/{id}`, `PUT /api/events/{id}` | Host | Read it, or edit it before the reveal |
+| `POST /api/events/{id}/checkout` | Host | Pay and go live |
+| `POST /api/events/{id}/cancel` | Host | Cancel and email everyone |
+| `POST /api/events/{id}/waitlist/promote` | Host | Let in whoever has waited longest |
+| `GET /api/events/{id}/door` | Host | The list a door phone keeps for when it's offline |
+| `POST /api/events/{id}/checkin` | Host | Check a pass: `valid`, `already_scanned`, `waitlisted`, `cancelled` or `invalid` |
+| `GET /api/public/events/{slug}` | Anyone | What's on the flyer. Never the address |
+| `POST /api/public/events/{slug}/rsvp` | Anyone | Join the list or the waitlist |
+| `GET /api/pass/{token}/qr.png` | Pass holder | The QR code |
+| `POST /api/pass/{token}/cancel` | Pass holder | Give up a place |
+| `POST /webhook/stripe` | Stripe | Payment confirmation |
+| `POST /api/admin/run-now` | Operator | Run the reveal job now. Send `ADMIN_TOKEN` as `X-Admin-Token` |
+| `GET /health` | Anyone | Health check |
+
+Demo mode adds `POST /api/demo/start` and `POST /api/demo/reveal/{id}`, which return 404 in production.
+
+[ARCHITECTURE.md](ARCHITECTURE.md) covers the design, security and known limits.
+
+The door page uses [html5-qrcode](https://github.com/mebjas/html5-qrcode) to read the camera, under the Apache 2.0 license. Its license is in `app/static/vendor`.

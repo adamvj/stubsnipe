@@ -1,46 +1,72 @@
-"""FastAPI app: wiring, scheduler lifespan, HTML pages, JSON API and the Stripe webhook."""
+"""FastAPI app: wiring, the scheduled job, HTML pages, JSON API and the Stripe webhook."""
 
 import hashlib
 import hmac
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import APIRouter, BackgroundTasks, Depends, FastAPI, Header, HTTPException, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    FastAPI,
+    Header,
+    HTTPException,
+    Request,
+    Response,
+)
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
+from app.accounts import SESSION_LIFETIME, Accounts
 from app.config import Settings, configure_logging
 from app.db import Database
+from app.events import Events
 from app.models import (
-    CheckoutResponse,
+    Account,
+    CheckinRequest,
+    CheckinResponse,
+    DoorList,
+    EmailRequest,
+    Event,
+    EventForm,
+    Guest,
     Health,
-    PollSummary,
-    Watch,
-    WatchCreate,
-    WatchDetail,
+    HostEvent,
+    JobSummary,
+    NextStep,
+    PublicEvent,
+    RsvpRequest,
+    RsvpResponse,
 )
 from app.notifier import Notifier
+from app.passes import qr_data_uri, qr_png
 from app.payments import InvalidWebhook, Payments, PaymentsUnavailable
-from app.providers import build_provider
-from app.providers.base import (
-    FlightProvider,
-    ProviderError,
-    RouteNotFound,
-    cheapest_match,
-    clock,
-    hour_label,
-)
-from app.providers.mock import DEMO_ROUTES, MockProvider
-from app.watcher import Watcher
 
 APP_DIR = Path(__file__).parent
+COOKIE = "session"
+TIMEZONES = {
+    "America/New_York": "Eastern",
+    "America/Chicago": "Central",
+    "America/Denver": "Mountain",
+    "America/Phoenix": "Arizona",
+    "America/Los_Angeles": "Pacific",
+    "America/Anchorage": "Alaska",
+    "Pacific/Honolulu": "Hawaii",
+    "America/Toronto": "Toronto",
+    "America/Mexico_City": "Mexico City",
+    "Europe/London": "London",
+    "Europe/Berlin": "Berlin",
+}
+
 templates = Jinja2Templates(directory=APP_DIR / "templates")
 router = APIRouter()
 
@@ -52,23 +78,22 @@ router = APIRouter()
 class Services:
     settings: Settings
     db: Database
-    provider: FlightProvider | None
     notifier: Notifier
+    accounts: Accounts
     payments: Payments
-    watcher: Watcher
+    events: Events
 
 
 def build_services(settings: Settings) -> Services:
     db = Database(settings.database_url)
-    provider = build_provider(settings)
     notifier = Notifier(settings)
     return Services(
         settings=settings,
         db=db,
-        provider=provider,
         notifier=notifier,
+        accounts=Accounts(db, notifier),
         payments=Payments(settings, db),
-        watcher=Watcher(db, provider, notifier),
+        events=Events(db, notifier),
     )
 
 
@@ -83,9 +108,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         scheduler = BackgroundScheduler(timezone=UTC)
         if settings.enable_scheduler:
             scheduler.add_job(
-                services.watcher.poll_all,
+                services.events.run,
                 "interval",
-                seconds=settings.poll_seconds,
+                seconds=settings.job_interval_seconds,
                 max_instances=1,
                 coalesce=True,
             )
@@ -97,9 +122,24 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title=settings.app_name, lifespan=lifespan)
     app.state.services = services
+    app.middleware("http")(_headers)
     app.include_router(router)
     app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
     return app
+
+
+async def _headers(request: Request, call_next) -> Response:
+    response = await call_next(request)
+    # Passes and sign-in links are secrets in a URL, so never hand one to another site.
+    response.headers["Referrer-Policy"] = "same-origin"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "SAMEORIGIN"
+    if not request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+# --- who is asking ---------------------------------------------------------
 
 
 def get_services(request: Request) -> Services:
@@ -109,14 +149,48 @@ def get_services(request: Request) -> Services:
 ServicesDep = Annotated[Services, Depends(get_services)]
 
 
-def find_watch(watch_id: str, services: ServicesDep) -> Watch:
-    watch = services.db.get_watch(watch_id)
-    if watch is None:
-        raise HTTPException(404, "Watch not found")
-    return watch
+def current_host(request: Request, services: ServicesDep) -> Account | None:
+    return services.accounts.from_session(request.cookies.get(COOKIE))
 
 
-WatchDep = Annotated[Watch, Depends(find_watch)]
+VisitorDep = Annotated[Account | None, Depends(current_host)]
+
+
+def require_host(visitor: VisitorDep) -> Account:
+    if visitor is None:
+        raise HTTPException(401, "Sign in first.")
+    return visitor
+
+
+HostDep = Annotated[Account, Depends(require_host)]
+
+
+def own_event(event_id: str, services: ServicesDep, host: HostDep) -> Event:
+    """Someone else's event looks exactly like one that doesn't exist."""
+    event = services.db.event(event_id)
+    if event is None or event.account_id != host.id:
+        raise HTTPException(404, "Event not found")
+    return event
+
+
+def public_event(slug: str, services: ServicesDep) -> Event:
+    """An event strangers may see: anything the host has put live, even if it's now over."""
+    event = services.db.event_by_slug(slug)
+    if event is None or event.status == "pending_payment":
+        raise HTTPException(404, "Event not found")
+    return event
+
+
+def pass_holder(qr_token: str, services: ServicesDep) -> Guest:
+    guest = services.db.guest_by_token(qr_token)
+    if guest is None:
+        raise HTTPException(404, "Pass not found")
+    return guest
+
+
+OwnEventDep = Annotated[Event, Depends(own_event)]
+PublicEventDep = Annotated[Event, Depends(public_event)]
+PassDep = Annotated[Guest, Depends(pass_holder)]
 
 
 def require_admin(
@@ -132,145 +206,342 @@ def require_admin(
         raise HTTPException(403, "Admin token required")
 
 
+def _start_session(response: Response, services: Services, token: str) -> None:
+    response.set_cookie(
+        COOKIE,
+        token,
+        max_age=int(SESSION_LIFETIME.total_seconds()),
+        httponly=True,
+        samesite="lax",  # also stops other sites submitting requests as this host
+        secure=services.settings.base_url.startswith("https://"),
+    )
+
+
 # --- pages -----------------------------------------------------------------
 
 
+def _page(request: Request, name: str, services: Services, status: int = 200, **context):
+    context |= {"settings": services.settings, "timezones": TIMEZONES}
+    return templates.TemplateResponse(request, name, context, status_code=status)
+
+
+def _host_event(request: Request, event_id: str, services: Services, visitor: Account | None):
+    """The host's own event, or the page to show instead."""
+    if visitor is None:
+        return None, RedirectResponse("/sign-in", status_code=303)
+    event = services.db.event(event_id)
+    if event is None or event.account_id != visitor.id:
+        return None, _page(request, "missing.html", services, status=404)
+    return event, None
+
+
 @router.get("/", response_class=HTMLResponse)
-def index(request: Request, services: ServicesDep):
-    return _render_index(request, services)
+def home(request: Request, services: ServicesDep, visitor: VisitorDep):
+    if visitor is None:
+        return _page(request, "index.html", services)
+    mine = services.db.events_of(visitor.id)
+    counts = {event.id: services.db.headcount(event.id) for event in mine}
+    return _page(request, "dashboard.html", services, host=visitor, events=mine, counts=counts)
 
 
-@router.get("/watch/{watch_id}", response_class=HTMLResponse)
-def watch_page(request: Request, watch_id: str, services: ServicesDep):
-    watch = services.db.get_watch(watch_id)
-    if watch is None:
-        return _render_index(
-            request, services, notice="That watch doesn't exist. Start a new one here.", status=404
-        )
-    snapshots = services.db.snapshots(watch_id)
-    # The latest check decides what's true now. A failed search tells us nothing new.
-    latest = next((s for s in snapshots if s.status != "error"), None)
-    price_now = latest.observed_price if latest else None
-    if watch.status == "triggered":
-        price_now = watch.last_seen_price  # the price the alert was sent for
-    return templates.TemplateResponse(
+@router.get("/events/new", response_class=HTMLResponse)
+def new_event_page(request: Request, services: ServicesDep, visitor: VisitorDep):
+    if visitor is None:
+        return RedirectResponse("/sign-in", status_code=303)
+    return _page(request, "event_form.html", services, event=None)
+
+
+@router.get("/events/{event_id}", response_class=HTMLResponse)
+def event_page(request: Request, event_id: str, services: ServicesDep, visitor: VisitorDep):
+    event, instead = _host_event(request, event_id, services, visitor)
+    if instead:
+        return instead
+    if event.status == "pending_payment" and services.payments.confirm(event):
+        event = services.db.event(event.id)  # just back from Stripe, ahead of the webhook
+    guests = services.db.guests_of(event.id)
+    sample = next((guest for guest in guests if guest.is_in), None)
+    preview = services.settings.demo_mode and event.is_revealed and sample
+    return _page(
         request,
-        "status.html",
-        {
-            "settings": services.settings,
-            "watch": watch,
-            "snapshots": snapshots,
-            "chart": chart([s.observed_price for s in reversed(snapshots)], watch.max_price),
-            "price_now": price_now,
-            "can_simulate": services.settings.demo_mode and watch.status == "active",
-            "alert_subject": services.notifier.subject(watch) if watch.triggered_at else None,
-            "alert_html": services.notifier.render_html(watch) if watch.triggered_at else None,
-        },
+        "event.html",
+        services,
+        event=event,
+        guests=guests,
+        count=services.db.headcount(event.id),
+        email_preview=services.notifier.render_reveal(event, sample, qr_data_uri(sample.qr_token))
+        if preview
+        else None,
     )
 
 
-@router.get("/demo/checkout/{watch_id}")
-def demo_checkout(watch: WatchDep, services: ServicesDep) -> RedirectResponse:
-    """Stands in for Stripe's hosted page. Exists only while checkout is simulated."""
-    if not services.payments.simulated:
-        raise HTTPException(404)
-    if services.db.activate(watch.id):
-        services.watcher.poll_one(watch.id)
-    return RedirectResponse(f"/watch/{watch.id}?activated=1", status_code=303)
+@router.get("/events/{event_id}/edit", response_class=HTMLResponse)
+def edit_event_page(request: Request, event_id: str, services: ServicesDep, visitor: VisitorDep):
+    event, instead = _host_event(request, event_id, services, visitor)
+    if instead:
+        return instead
+    if event.is_revealed or event.status not in ("pending_payment", "live"):
+        return RedirectResponse(f"/events/{event.id}", status_code=303)
+    return _page(request, "event_form.html", services, event=event)
 
 
-# --- API -------------------------------------------------------------------
+@router.get("/door/{event_id}", response_class=HTMLResponse)
+def door_page(request: Request, event_id: str, services: ServicesDep, visitor: VisitorDep):
+    event, instead = _host_event(request, event_id, services, visitor)
+    if instead:
+        return instead
+    demo = services.settings.demo_mode
+    return _page(
+        request,
+        "door.html",
+        services,
+        event=event,
+        door=services.events.door_list(event),
+        # Real tokens, so the demo can scan without a second device. Never outside demo mode.
+        demo_passes=[g for g in services.db.guests_of(event.id)][:6] if demo else [],
+    )
 
 
-@router.post("/api/watches", status_code=201)
-def create_watch(body: WatchCreate, services: ServicesDep) -> CheckoutResponse:
-    provider = services.provider
-    if provider is None:
-        raise HTTPException(503, "Flight search isn't set up on this server")
+@router.get("/e/{slug}", response_class=HTMLResponse)
+def public_event_page(request: Request, slug: str, services: ServicesDep):
+    event = services.db.event_by_slug(slug)
+    if event is None or event.status == "pending_payment":
+        return _page(request, "missing.html", services, status=404)
+    # The template gets the public view and nothing else, so it can't show a secret by mistake.
+    view = services.events.public_view(event)
+    closed = event.status != "live" or event.is_over
+    return _page(
+        request, "event_public.html", services, event=view, paper=event.paper, closed=closed
+    )
+
+
+@router.get("/pass/{qr_token}", response_class=HTMLResponse)
+def pass_page(request: Request, qr_token: str, services: ServicesDep):
+    guest = services.db.guest_by_token(qr_token)
+    if guest is None:
+        return _page(request, "missing.html", services, status=404)
+    event = services.db.event(guest.event_id)
+    address = {"where": event.secret_address, "how": event.entry_instructions}
+    return _page(
+        request,
+        "pass.html",
+        services,
+        guest=guest,
+        event=services.events.public_view(event),
+        paper=event.paper,
+        reveals=event.reveals,
+        payment_note=event.payment_note if guest.is_in else None,
+        address=address if event.is_revealed and guest.is_in else None,
+    )
+
+
+@router.get("/sign-in", response_class=HTMLResponse)
+def sign_in_page(request: Request, services: ServicesDep):
+    return _page(request, "signin.html", services, token=None)
+
+
+@router.get("/sign-in/{token}", response_class=HTMLResponse)
+def sign_in_link(request: Request, token: str, services: ServicesDep):
+    """Shows a button instead of signing in, because mail scanners open links by themselves."""
+    valid = services.accounts.link_is_valid(token)
+    status = 200 if valid else 410
+    token = token if valid else None
+    return _page(request, "signin.html", services, status=status, token=token, expired=not valid)
+
+
+@router.post("/sign-in/{token}")
+def redeem_sign_in_link(token: str, services: ServicesDep) -> RedirectResponse:
+    session = services.accounts.redeem_link(token)
+    if session is None:
+        return RedirectResponse(f"/sign-in/{token}", status_code=303)
+    response = RedirectResponse("/", status_code=303)
+    _start_session(response, services, session)
+    return response
+
+
+# --- host API --------------------------------------------------------------
+
+
+@router.post("/api/sign-in")
+def request_sign_in(body: EmailRequest, services: ServicesDep) -> NextStep:
+    """An email address alone never signs anyone in. It only gets a link sent to it."""
+    if services.settings.demo_mode:
+        raise HTTPException(409, "The demo has no sign-in. Open it from the home page.")
+    services.accounts.send_link(services.db.get_or_create_account(body.email))
+    return NextStep(message="Check your email for a sign-in link. It lasts 15 minutes.")
+
+
+@router.post("/api/sign-out")
+def sign_out(request: Request, services: ServicesDep, response: Response) -> NextStep:
+    services.accounts.end_session(request.cookies.get(COOKIE))
+    response.delete_cookie(COOKIE)
+    return NextStep(redirect_url="/")
+
+
+@router.post("/api/events", status_code=201)
+def create_event(body: EventForm, host: HostDep, services: ServicesDep) -> NextStep:
+    event = services.events.create(host.id, body)
+    return NextStep(redirect_url=f"/events/{event.id}")
+
+
+@router.get("/api/events/{event_id}")
+def host_event(event: OwnEventDep, services: ServicesDep) -> HostEvent:
+    fields = event.model_dump(include=HostEvent.model_fields.keys())
+    return HostEvent(**fields, headcount=services.db.headcount(event.id))
+
+
+@router.put("/api/events/{event_id}")
+def edit_event(
+    body: EventForm, event: OwnEventDep, services: ServicesDep, background: BackgroundTasks
+) -> NextStep:
+    if not services.events.edit(event, body):
+        raise HTTPException(409, "The address is already out, so this event can't be changed.")
+    background.add_task(services.events.send_due)
+    return NextStep(redirect_url=f"/events/{event.id}")
+
+
+@router.post("/api/events/{event_id}/checkout")
+def checkout(event: OwnEventDep, host: HostDep, services: ServicesDep) -> NextStep:
+    if event.status != "pending_payment":
+        raise HTTPException(409, "This event is already paid for.")
+    if datetime.fromisoformat(event.event_start_at) < datetime.now(UTC):
+        raise HTTPException(409, "This event's date has passed. Change it before you pay.")
     try:
-        offers = provider.search(body.query)
-    except RouteNotFound as exc:
-        raise HTTPException(404, str(exc)) from None
-    except ProviderError:
-        raise HTTPException(502, "Flight search didn't respond. Try again shortly.") from None
+        return NextStep(redirect_url=services.payments.checkout_url(event, host.email))
+    except PaymentsUnavailable as exc:
+        raise HTTPException(503, str(exc)) from None
 
-    # "Nothing fits yet" is what a watch is for. "No flights at all" is a watch that can't work.
-    if not offers:
-        raise HTTPException(
-            422, "No flights are on sale for that route and date, so you weren't charged."
+
+@router.post("/api/events/{event_id}/cancel")
+def cancel_event(
+    event: OwnEventDep, services: ServicesDep, background: BackgroundTasks
+) -> NextStep:
+    if not services.db.cancel_event(event.id):
+        raise HTTPException(409, "This event has already ended.")
+    background.add_task(services.events.send_due)
+    return NextStep(redirect_url=f"/events/{event.id}")
+
+
+@router.post("/api/events/{event_id}/waitlist/promote")
+def promote_waitlist(
+    event: OwnEventDep, services: ServicesDep, background: BackgroundTasks
+) -> NextStep:
+    if event.status != "live":
+        raise HTTPException(409, "This event isn't live.")
+    guest = services.db.promote_next(event.id)
+    if guest is None:
+        raise HTTPException(409, "Nobody is waiting.")
+    background.add_task(services.events.send_due)
+    return NextStep(message=f"{guest.name} is in. Their pass is on its way.")
+
+
+@router.get("/api/events/{event_id}/door")
+def door_list(event: OwnEventDep, services: ServicesDep) -> DoorList:
+    return services.events.door_list(event)
+
+
+@router.post("/api/events/{event_id}/checkin")
+def check_in(body: CheckinRequest, event: OwnEventDep, services: ServicesDep) -> CheckinResponse:
+    if event.status != "live":
+        raise HTTPException(409, "This event isn't live.")
+    return services.events.check_in(event, body)
+
+
+# --- guest API -------------------------------------------------------------
+
+
+@router.get("/api/public/events/{slug}")
+def public_event_detail(event: PublicEventDep, services: ServicesDep) -> PublicEvent:
+    return services.events.public_view(event)
+
+
+@router.post("/api/public/events/{slug}/rsvp")
+def rsvp(
+    body: RsvpRequest, event: PublicEventDep, services: ServicesDep, background: BackgroundTasks
+) -> RsvpResponse:
+    """Passes go to the inbox, never back to the browser. Otherwise a made-up address would be
+    enough to get one, and typing a friend's would hand over theirs."""
+    outcome = services.events.rsvp(event, body.name, body.email)
+    if outcome is None:
+        raise HTTPException(409, "This event isn't taking RSVPs.")
+    background.add_task(services.events.send_due)
+    guest, is_new = outcome
+    if not is_new:
+        return RsvpResponse(
+            status="check_email",
+            message="That email is already on the list, so we've sent the pass there again.",
         )
-
-    watch = services.db.create_watch(
-        provider=provider.name,
-        **asdict(body.query),
-        **body.model_dump(
-            include={
-                "nonstop_only",
-                "include_carry_on",
-                "earliest_depart_hour",
-                "latest_depart_hour",
-                "contact_email",
-            }
-        ),
-        max_price=round(body.max_price, 2) or 0.01,
+    if guest.status == "confirmed":
+        message = f"You're on the list. We've sent your pass to {guest.email}."
+    else:
+        message = f"It's full, so you're on the waitlist. We'll write to {guest.email}."
+    demo = services.settings.demo_mode
+    return RsvpResponse(
+        status=guest.status,
+        message=message,
+        pass_url=f"/pass/{guest.qr_token}" if demo else None,
     )
-    return _checkout(watch, services)
 
 
-@router.post("/api/watches/{watch_id}/checkout")
-def resume_checkout(watch: WatchDep, services: ServicesDep) -> CheckoutResponse:
-    """Go back to payment for a watch whose checkout was abandoned."""
-    if watch.status != "pending_payment":
-        raise HTTPException(409, "This watch is already paid for")
-    return _checkout(watch, services)
+@router.get("/api/pass/{qr_token}/qr.png")
+def pass_qr(guest: PassDep) -> Response:
+    if not guest.is_in:
+        raise HTTPException(404, "This guest doesn't have a pass yet.")
+    return Response(qr_png(guest.qr_token), media_type="image/png")
 
 
-@router.get("/api/watches/{watch_id}")
-def watch_detail(watch: WatchDep, services: ServicesDep) -> WatchDetail:
-    return WatchDetail(
-        **watch.model_dump(include=WatchDetail.model_fields.keys() - {"contact_email"}),
-        contact_email=watch.masked_email,
-        price_snapshots=services.db.snapshots(watch.id),
-    )
+@router.post("/api/pass/{qr_token}/cancel")
+def give_up_place(guest: PassDep, services: ServicesDep) -> NextStep:
+    if not services.db.cancel_guest(guest.id):
+        raise HTTPException(409, "This pass can't be cancelled.")
+    return NextStep(redirect_url=f"/pass/{guest.qr_token}")
+
+
+# --- demo ------------------------------------------------------------------
+
+
+@router.post("/api/demo/start")
+def start_demo(services: ServicesDep, response: Response) -> NextStep:
+    """Every visitor gets their own host account and event, so they can't disturb each other."""
+    if not services.settings.demo_mode:
+        raise HTTPException(404)
+    host = services.db.get_or_create_account(f"demo-{secrets.token_hex(8)}@demo.invalid")
+    event = services.events.seed_demo(host.id)
+    _start_session(response, services, services.accounts.start_session(host.id))
+    return NextStep(redirect_url=f"/events/{event.id}")
+
+
+@router.post("/api/demo/reveal/{event_id}")
+def reveal_now(event_id: str, services: ServicesDep, visitor: VisitorDep) -> JobSummary:
+    if not services.settings.demo_mode:
+        raise HTTPException(404)
+    event = own_event(event_id, services, require_host(visitor))
+    if not services.db.reveal_now(event.id):
+        raise HTTPException(409, "The address is already out.")
+    return services.events.run()
+
+
+# --- operations ------------------------------------------------------------
 
 
 @router.post("/webhook/stripe")
 async def stripe_webhook(
     request: Request,
     services: ServicesDep,
-    background: BackgroundTasks,
     stripe_signature: Annotated[str | None, Header()] = None,
 ) -> dict[str, bool]:
     payload = await request.body()  # the signature covers the exact bytes
     try:
-        activated = await run_in_threadpool(
-            services.payments.handle_webhook, payload, stripe_signature
-        )
+        await run_in_threadpool(services.payments.handle_webhook, payload, stripe_signature)
     except InvalidWebhook as exc:
         raise HTTPException(400, str(exc)) from None
     except PaymentsUnavailable as exc:
         raise HTTPException(503, str(exc)) from None
-    if activated:
-        background.add_task(services.watcher.poll_one, activated)
     return {"received": True}
 
 
-@router.post("/api/admin/poll-now", dependencies=[Depends(require_admin)])
-def poll_now(services: ServicesDep) -> PollSummary:
-    return services.watcher.poll_all()
-
-
-@router.post("/api/demo/drop-price/{watch_id}")
-def drop_price(watch_id: str, services: ServicesDep) -> PollSummary:
-    if not services.settings.demo_mode:
-        raise HTTPException(404)
-    watch = find_watch(watch_id, services)
-    if watch.status != "active":
-        raise HTTPException(409, "Only an active watch can be triggered")
-    try:
-        return services.watcher.simulate_drop(watch)
-    except ProviderError as exc:
-        raise HTTPException(409, str(exc)) from None
+@router.post("/api/admin/run-now", dependencies=[Depends(require_admin)])
+def run_now(services: ServicesDep) -> JobSummary:
+    return services.events.run()
 
 
 @router.get("/health")
@@ -278,103 +549,11 @@ def health(services: ServicesDep) -> Health:
     return Health(demo_mode=services.settings.demo_mode)
 
 
-# --- helpers ---------------------------------------------------------------
+# --- template helpers ------------------------------------------------------
 
 
-def _checkout(watch: Watch, services: Services) -> CheckoutResponse:
-    try:
-        url = services.payments.checkout_url(watch)
-    except PaymentsUnavailable as exc:
-        raise HTTPException(503, str(exc)) from None
-    return CheckoutResponse(watch_id=watch.id, checkout_url=url)
-
-
-def _render_index(
-    request: Request, services: Services, notice: str | None = None, status: int = 200
-) -> HTMLResponse:
-    return templates.TemplateResponse(
-        request,
-        "index.html",
-        {
-            "settings": services.settings,
-            "presets": _presets(services.provider),
-            "notice": notice,
-            "today": datetime.now(UTC).date().isoformat(),
-        },
-        status_code=status,
-    )
-
-
-def _presets(provider: FlightProvider | None) -> list[dict]:
-    """The example routes behind the landing page's windows. Always simulated flights."""
-    mock = provider if isinstance(provider, MockProvider) else MockProvider()
-    presets = []
-    for route in DEMO_ROUTES:
-        query = route.preset(datetime.now(UTC).date())
-        offers = sorted(mock.search(query), key=lambda offer: offer.legs[0].departs_at)
-        best = cheapest_match(offers, route.rules).lowest_price
-        presets.append(
-            {
-                "cities": route.cities,
-                "flights": [
-                    {
-                        "price": offer.price,
-                        "time": clock(offer.legs[0].departs_at),
-                        "minutes": offer.legs[0].departs_at.hour * 60
-                        + offer.legs[0].departs_at.minute,
-                        "stops": max(leg.stops for leg in offer.legs),
-                        "carry_on": offer.carry_on,
-                    }
-                    for offer in offers
-                ],
-                "form": {**asdict(query), **asdict(route.rules), "max_price": round(best * 0.82)},
-            }
-        )
-    return presets
-
-
-def chart(prices: list[float | None], limit: float) -> dict | None:
-    """Geometry for the flight path, in a 100x100 viewBox. Unknown prices leave a gap."""
-    known = [p for p in prices if p is not None]
-    if not known:
-        return None
-    low, high = min(*known, limit), max(*known, limit)
-    span = (high - low) or high * 0.1
-    # Extra room at the bottom keeps the "within your limit" strip visible.
-    top, bottom = high + 0.35 * span, low - 0.5 * span
-
-    def y(price: float) -> float:
-        return round(100 * (top - price) / (top - bottom), 2)
-
-    if len(prices) == 1:
-        prices = prices * 2  # one reading still deserves a visible line
-    path, end, drawing = [], (0.0, 0.0), False
-    for i, price in enumerate(prices):
-        if price is None:
-            drawing = False
-            continue
-        end = (round(100 * i / (len(prices) - 1), 2), y(price))
-        path.append(f"{'L' if drawing else 'M'}{end[0]} {end[1]}")
-        drawing = True
-    return {"path": "".join(path), "end_x": end[0], "end_y": end[1], "target_y": y(limit)}
-
-
-def money(value: float | None) -> str:
-    """$148, $148.50, or a dash for an unknown price."""
-    if value is None:
-        return "—"
-    return f"${value:,.0f}" if value == int(value) else f"${value:,.2f}"
-
-
-def interval_label(seconds: int) -> str:
-    """every minute, every 15 minutes, every 45 seconds."""
-    count, unit = (seconds // 60, "minute") if seconds % 60 == 0 else (seconds, "second")
-    return f"every {unit}" if count == 1 else f"every {count} {unit}s"
-
-
-def utc_label(value: str) -> str:
-    """Readable UTC time. The browser swaps in local time where JavaScript runs."""
-    return datetime.fromisoformat(value).strftime("%b %d, %H:%M:%S UTC")
+def money(cents: int) -> str:
+    return f"${cents // 100}" if cents % 100 == 0 else f"${cents / 100:.2f}"
 
 
 def asset(name: str) -> str:
@@ -385,8 +564,5 @@ def asset(name: str) -> str:
 
 templates.env.globals["asset"] = asset
 templates.env.filters["money"] = money
-templates.env.filters["utc_label"] = utc_label
-templates.env.filters["hour_label"] = hour_label
-templates.env.filters["interval"] = interval_label
 
 app = create_app()

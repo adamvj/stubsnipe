@@ -1,181 +1,265 @@
-"""Pydantic schemas: the stored watch, plus API requests and responses."""
+"""Pydantic schemas: stored rows, plus API requests and responses.
 
-from datetime import UTC, date, datetime, timedelta
+`Event` and `Guest` hold secrets and must never be returned from a route. The `Public...` and
+`Host...` classes list exactly what each audience may see.
+"""
+
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal
+from zoneinfo import ZoneInfo, available_timezones
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
-    BeforeValidator,
+    ConfigDict,
     EmailStr,
     Field,
+    StringConstraints,
     ValidationInfo,
     field_validator,
 )
 
-from app.providers.base import FlightQuery, FlightRules
+EventStatus = Literal["pending_payment", "live", "completed", "cancelled"]
+GuestStatus = Literal["confirmed", "waitlisted", "checked_in", "cancelled"]
+ScanResult = Literal["valid", "already_scanned", "waitlisted", "cancelled", "invalid"]
+Paper = Literal["pink", "yellow", "orange", "blue"]
 
-ProviderName = Literal["mock", "duffel"]
-WatchStatus = Literal["pending_payment", "active", "triggered", "expired", "cancelled"]
-SnapshotStatus = Literal["ok", "error", "missing_price"]
-
-AirportCode = Annotated[
-    str,
-    BeforeValidator(lambda value: value.strip().upper() if isinstance(value, str) else value),
-    Field(pattern=r"^[A-Z]{3}$"),
-]
-Hour = Annotated[int, Field(ge=0, le=23)]
-
-BOOKING_WINDOW = timedelta(days=330)  # airlines publish schedules about this far ahead
+EVENT_LENGTH = timedelta(hours=18)  # after this the event is over and its job is done
 
 
-class Watch(BaseModel):
-    """One row of the watches table."""
+def iso_utc(moment: datetime | None = None) -> str:
+    return (moment or datetime.now(UTC)).astimezone(UTC).isoformat(timespec="microseconds")
+
+
+class Account(BaseModel):
+    """A host."""
 
     id: str
-    provider: ProviderName
-    origin: str
-    destination: str
-    depart_date: str
-    return_date: str | None = None
-    nonstop_only: bool = False
-    include_carry_on: bool = False
-    earliest_depart_hour: int | None = None
-    latest_depart_hour: int | None = None
-    max_price: float
-    contact_email: str
-    status: WatchStatus
-    last_seen_price: float | None = None  # lowest price that fit the rules, never zero
-    matched_flight_summary: str | None = None
-    booking_url: str | None = None
-    last_checked_at: str | None = None
-    triggered_at: str | None = None
-    notified_at: str | None = None
+    email: str
+    created_at: str
+
+
+class Event(BaseModel):
+    """One row of the events table. Contains the secret address."""
+
+    id: str
+    account_id: str
+    slug: str
+    title: str
+    neighborhood: str
+    secret_address: str
+    entry_instructions: str | None = None
+    timezone: str
+    event_start_at: str
+    reveal_at: str
+    capacity: int
+    payment_note: str | None = None
+    paper: Paper = "pink"
+    status: EventStatus
     stripe_session_id: str | None = None
+    revealed_at: str | None = None
+    cancelled_at: str | None = None
     created_at: str
 
     @property
-    def query(self) -> FlightQuery:
-        return FlightQuery(self.origin, self.destination, self.depart_date, self.return_date)
+    def is_revealed(self) -> bool:
+        return self.status in ("live", "completed") and self.reveal_at <= iso_utc()
 
     @property
-    def rules(self) -> FlightRules:
-        return FlightRules(
-            self.nonstop_only,
-            self.include_carry_on,
-            self.earliest_depart_hour,
-            self.latest_depart_hour,
-        )
+    def is_over(self) -> bool:
+        return datetime.fromisoformat(self.event_start_at) + EVENT_LENGTH < datetime.now(UTC)
 
     @property
-    def route(self) -> str:
-        return f"{self.origin} to {self.destination}"
+    def starts(self) -> str:
+        return local_label(self.event_start_at, self.timezone)
 
     @property
-    def dates(self) -> str:
-        return trip_dates(self.query)
+    def reveals(self) -> str:
+        return local_label(self.reveal_at, self.timezone)
 
     @property
-    def masked_email(self) -> str:
-        name, _, domain = self.contact_email.partition("@")
-        return f"{name[:1]}***@{domain}"
-
-
-class Snapshot(BaseModel):
-    observed_price: float | None
-    observed_at: str
-    status: SnapshotStatus
-
-
-class WatchCreate(BaseModel):
-    origin: AirportCode
-    destination: AirportCode
-    depart_date: date
-    return_date: date | None = None
-    nonstop_only: bool = False
-    include_carry_on: bool = False
-    earliest_depart_hour: Hour | None = None
-    latest_depart_hour: Hour | None = None
-    max_price: float = Field(gt=0, le=100_000, allow_inf_nan=False)
-    contact_email: EmailStr
-
-    @field_validator("destination")
-    @classmethod
-    def _different_airports(cls, value: str, info: ValidationInfo) -> str:
-        if value == info.data.get("origin"):
-            raise ValueError("Choose two different airports.")
-        return value
-
-    @field_validator("depart_date")
-    @classmethod
-    def _bookable_date(cls, value: date) -> date:
-        # A day of slack: it can still be yesterday where the customer is.
-        today = datetime.now(UTC).date()
-        if value < today - timedelta(days=1):
-            raise ValueError("The departure date has passed.")
-        if value > today + BOOKING_WINDOW:
-            raise ValueError("Airlines don't sell flights that far ahead yet.")
-        return value
-
-    @field_validator("return_date")
-    @classmethod
-    def _return_after_departure(cls, value: date | None, info: ValidationInfo) -> date | None:
-        depart = info.data.get("depart_date")
-        if value and depart and value < depart:
-            raise ValueError("The return date is before the departure date.")
-        return value
-
-    @field_validator("latest_depart_hour")
-    @classmethod
-    def _window_in_order(cls, value: int | None, info: ValidationInfo) -> int | None:
-        earliest = info.data.get("earliest_depart_hour")
-        if value is not None and earliest is not None and value <= earliest:
-            raise ValueError("The latest departure must be after the earliest.")
-        return value
+    def start_local(self) -> str:
+        """For a datetime-local input."""
+        moment = datetime.fromisoformat(self.event_start_at).astimezone(ZoneInfo(self.timezone))
+        return moment.strftime("%Y-%m-%dT%H:%M")
 
     @property
-    def query(self) -> FlightQuery:
-        return FlightQuery(
-            self.origin,
-            self.destination,
-            self.depart_date.isoformat(),
-            self.return_date.isoformat() if self.return_date else None,
-        )
+    def reveal_hours_before(self) -> int:
+        gap = datetime.fromisoformat(self.event_start_at) - datetime.fromisoformat(self.reveal_at)
+        return round(gap.total_seconds() / 3600)
 
 
-class CheckoutResponse(BaseModel):
-    watch_id: str
-    checkout_url: str
-
-
-class WatchDetail(BaseModel):
-    """Public view of a watch. Leaves out the Stripe session and masks the email."""
+class Guest(BaseModel):
+    """One row of the guests table. `qr_token` is the pass itself, so treat it as a password."""
 
     id: str
-    provider: ProviderName
-    origin: str
-    destination: str
-    depart_date: str
-    return_date: str | None
-    nonstop_only: bool
-    include_carry_on: bool
-    earliest_depart_hour: int | None
-    latest_depart_hour: int | None
-    max_price: float
-    contact_email: str
-    status: WatchStatus
-    last_seen_price: float | None
-    matched_flight_summary: str | None
-    booking_url: str | None
-    last_checked_at: str | None
-    triggered_at: str | None
+    event_id: str
+    name: str
+    email: str
+    status: GuestStatus
+    qr_token: str
+    scan_id: str | None = None
+    pass_requested_at: str
+    pass_sent_at: str | None = None
+    reveal_sent_at: str | None = None
+    cancel_sent_at: str | None = None
+    checked_in_at: str | None = None
     created_at: str
-    price_snapshots: list[Snapshot]
+
+    @property
+    def is_in(self) -> bool:
+        return self.status in ("confirmed", "checked_in")
 
 
-class PollSummary(BaseModel):
-    checked: int = 0
-    triggered: int = 0
-    errors: int = 0
+class Headcount(BaseModel):
+    confirmed: int = 0  # everyone with a place, including those already inside
+    waitlisted: int = 0
+    checked_in: int = 0
+
+
+def _known_timezone(value: str) -> str:
+    if value not in available_timezones():
+        raise ValueError("Choose a time zone from the list.")
+    return value
+
+
+Line = Annotated[str, StringConstraints(min_length=1, max_length=120)]
+Notes = Annotated[str, StringConstraints(max_length=500)]
+
+
+class EventForm(BaseModel):
+    """What a host fills in, for a new event or an edit."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    title: Line
+    neighborhood: Line
+    secret_address: Annotated[str, StringConstraints(min_length=1, max_length=300)]
+    entry_instructions: Notes | None = None
+    timezone: Annotated[str, AfterValidator(_known_timezone)] = "America/Chicago"
+    event_start_at: datetime  # without an offset, it's read as local time in `timezone`
+    reveal_hours_before: int = Field(default=2, ge=0, le=168)
+    capacity: int = Field(gt=0, le=10_000)
+    payment_note: Notes | None = None
+    paper: Paper = "pink"
+
+    @field_validator("event_start_at")
+    @classmethod
+    def _to_utc_in_the_future(cls, value: datetime, info: ValidationInfo) -> datetime:
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=ZoneInfo(info.data.get("timezone", "UTC")))
+        value = value.astimezone(UTC)
+        if value < datetime.now(UTC):
+            raise ValueError("Doors have to open in the future.")
+        return value
+
+    def columns(self) -> dict:
+        """Values for the events table."""
+        fields = self.model_dump(exclude={"event_start_at", "reveal_hours_before"})
+        for name in ("entry_instructions", "payment_note"):
+            fields[name] = fields[name] or None
+        reveal = self.event_start_at - timedelta(hours=self.reveal_hours_before)
+        return fields | {
+            "event_start_at": iso_utc(self.event_start_at),
+            "reveal_at": iso_utc(reveal),
+        }
+
+
+class EmailRequest(BaseModel):
+    email: EmailStr
+
+
+class RsvpRequest(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    name: Annotated[str, StringConstraints(min_length=1, max_length=80)]
+    email: EmailStr
+
+
+class CheckinRequest(BaseModel):
+    """Either a scanned token, or a guest picked from the list by name."""
+
+    model_config = ConfigDict(str_strip_whitespace=True)
+
+    qr_token: str | None = None
+    guest_id: str | None = None
+    # Chosen by the door phone for each scan, so repeating a request can't turn it red.
+    scan_id: Annotated[str, StringConstraints(max_length=64)] | None = None
+
+
+class CheckinResponse(BaseModel):
+    result: ScanResult
+    guest_name: str | None = None
+    checked_in_at: str | None = None
+    checked_in: int
+    confirmed: int
+
+
+class NextStep(BaseModel):
+    """Either somewhere to go next, or something to say."""
+
+    redirect_url: str | None = None
+    message: str | None = None
+
+
+class RsvpResponse(BaseModel):
+    status: Literal["confirmed", "waitlisted", "check_email"]
+    message: str
+    pass_url: str | None = None  # demo mode only, where no email is sent
+
+
+class PublicEvent(BaseModel):
+    """Everything a stranger may know. Adding a field here publishes it."""
+
+    slug: str
+    title: str
+    neighborhood: str
+    starts: str
+    event_start_at: str
+    reveal_at: str
+    status: EventStatus
+    capacity: int
+    spots_left: int
+
+
+class HostEvent(BaseModel):
+    id: str
+    slug: str
+    title: str
+    neighborhood: str
+    secret_address: str
+    entry_instructions: str | None
+    timezone: str
+    event_start_at: str
+    reveal_at: str
+    capacity: int
+    payment_note: str | None
+    paper: Paper
+    status: EventStatus
+    headcount: Headcount
+
+
+class DoorGuest(BaseModel):
+    """What the door phone keeps in memory so it can check passes without a signal."""
+
+    id: str
+    name: str
+    status: GuestStatus
+    token_hash: str  # SHA-256, so a lost phone doesn't hold usable passes
+    checked_in_at: str | None
+
+
+class DoorList(BaseModel):
+    checked_in: int
+    confirmed: int
+    capacity: int
+    guests: list[DoorGuest]
+
+
+class JobSummary(BaseModel):
+    revealed: int = 0
+    sent: int = 0
+    failed: int = 0
 
 
 class Health(BaseModel):
@@ -183,13 +267,8 @@ class Health(BaseModel):
     demo_mode: bool
 
 
-def trip_dates(query: FlightQuery) -> str:
-    """Mar 3 to Mar 8, or Mar 3 (one way)."""
-
-    def label(day: str) -> str:
-        parsed = date.fromisoformat(day)
-        return f"{parsed:%b} {parsed.day}"
-
-    if query.return_date:
-        return f"{label(query.depart_date)} to {label(query.return_date)}"
-    return f"{label(query.depart_date)} (one way)"
+def local_label(value: str, timezone: str) -> str:
+    """Sat, Jan 9 at 10:00 PM CST, in the event's own time zone."""
+    moment = datetime.fromisoformat(value).astimezone(ZoneInfo(timezone))
+    hour = f"{moment.hour % 12 or 12}:{moment:%M} {'AM' if moment.hour < 12 else 'PM'}"
+    return f"{moment:%a, %b} {moment.day} at {hour} {moment.tzname()}"

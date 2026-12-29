@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "_flyer.html" as f %}
+{% block title %}Your events | {{ settings.app_name }}{% endblock %}
+{% block nav %}<button class="link" data-send="/api/sign-out">{{ "Leave the demo" if settings.demo_mode else "Sign out" }}</button>{% endblock %}
+
+{% block body %}
+<main class="wrap board">
+  <div class="row-head">
+    <h1>{{ "Your events" if events else "No events yet" }}</h1>
+    <a class="button" href="/events/new">Make a flyer</a>
+  </div>
+  <p class="error" role="alert" id="action-error"></p>
+  {% if not events %}<p class="lead">Your first flyer takes about a minute. You only pay when you put it live.</p>{% endif %}
+  <ul class="wall">
+    {% for event in events %}
+    {% set count = counts[event.id] %}
+    <li class="flyer small-flyer paper-{{ event.paper }} {{ 'faded' if event.status in ('cancelled', 'completed') }}">
+      <h2 class="title {{ f.title_size(event.title) }}"><a href="/events/{{ event.id }}">{{ event.title }}</a></h2>
+      <p>{{ event.starts }}</p>
+      <p class="state">{{ {"pending_payment": "Not live yet", "live": "Address is out" if event.is_revealed else "Live", "completed": "Finished", "cancelled": "Cancelled"}[event.status] }}</p>
+      <dl class="counts">
+        <div><dd>{{ count.confirmed }}/{{ event.capacity }}</dd><dt>on the list</dt></div>
+        <div><dd>{{ count.waitlisted }}</dd><dt>waiting</dt></div>
+        <div><dd>{{ count.checked_in }}</dd><dt>inside</dt></div>
+      </dl>
+      {% if event.status == "live" %}
+      <p class="links"><a href="/door/{{ event.id }}">Open the door</a> <button class="link" data-copy="/e/{{ event.slug }}">Copy guest link</button></p>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+</main>
+{% endblock %}

@@ -1,114 +1,65 @@
 {% extends "base.html" %}
-{% import "plane.html" as art %}
-{% set price = (settings.watch_price_cents / 100) | money %}
+{% import "_flyer.html" as f %}
+{% set price = settings.event_price_cents | money %}
 
-{% block title %}{{ settings.app_name }}: only flights you'd actually take{% endblock %}
-{% block meta %}<meta name="description" content="Set your flight rules and your top price. Get one email when a flight fits all of them.">{% endblock %}
-{% block corner %}{% if settings.demo_mode %}<p>Demo mode</p>{% endif %}{% endblock %}
-
-{% macro hours(name, label) %}
-<label class="rule pick">
-  <span>{{ label }}</span>
-  <select name="{{ name }}" form="watch-form">
-    <option value="">Any time</option>
-    {% for hour in range(24) %}<option value="{{ hour }}">{{ hour | hour_label }}</option>{% endfor %}
-  </select>
-</label>
-{% endmacro %}
+{% block title %}{{ settings.app_name }}: the address comes last{% endblock %}
+{% block meta %}<meta name="description" content="Guest lists, timed address reveals and door scanning for events with a secret location.">{% endblock %}
+{% block nav %}{% if not settings.demo_mode %}<a href="/sign-in">Sign in</a>{% endif %}{% endblock %}
 
 {% block body %}
-{% if notice %}<div class="notice" role="status"><p class="wrap">{{ notice }}</p></div>{% endif %}
-
 <main>
-  <div class="fuselage">
-    <div class="wrap">
-      <div class="side">
-        <h1>Only flights you'd actually take.</h1>
-        <p class="lead">
-          Set your rules and watch the shades come down on every flight that breaks one.
-          Then we'll look {{ settings.poll_seconds | interval }}, and email you when the right one hits your price.
-        </p>
-
-        <div class="routes" role="group" aria-label="Example routes">
-          {% for preset in presets %}
-          <button type="button" data-route="{{ loop.index0 }}" aria-pressed="false">{{ preset.cities }}</button>
-          {% endfor %}
-        </div>
-
-        <fieldset class="rules">
-          <legend class="hush">Your rules</legend>
-          <label class="rule"><input type="checkbox" name="nonstop_only" form="watch-form"> Nonstop only</label>
-          <label class="rule"><input type="checkbox" name="include_carry_on" form="watch-form"> Carry-on included</label>
-          {{ hours("earliest_depart_hour", "Leave no earlier than") }}
-          {{ hours("latest_depart_hour", "Leave no later than") }}
-        </fieldset>
-
-        <ul class="windows" id="windows" aria-label="Flights on this route"></ul>
-        <div class="stripes" aria-hidden="true"></div>
-        <p class="verdict" id="verdict" aria-live="polite"></p>
-        <p class="sample quiet">These are simulated flights, not live fares.</p>
-      </div>
-
-      <form id="watch-form" class="door" novalidate>
-        <h2>Where to?</h2>
-        <div class="pair">
-          <label>From
-            <input class="code" name="origin" required pattern="[A-Za-z]{3}" maxlength="3" placeholder="AUS" autocapitalize="characters" autocomplete="off" spellcheck="false">
-          </label>
-          <label>To
-            <input class="code" name="destination" required pattern="[A-Za-z]{3}" maxlength="3" placeholder="CUN" autocapitalize="characters" autocomplete="off" spellcheck="false">
-          </label>
-        </div>
-        <div class="pair">
-          <label>Leave
-            <input name="depart_date" type="date" required min="{{ today }}">
-          </label>
-          <label>Return <span class="quiet">(optional)</span>
-            <input name="return_date" type="date" min="{{ today }}">
-          </label>
-        </div>
-        <label class="full">Most you'll pay <span class="quiet">(one adult, total)</span>
-          <span class="money">$<input name="max_price" type="number" inputmode="decimal" min="0.01" max="100000" step="0.01" required></span>
-        </label>
-        <label class="full">Email
-          <input name="contact_email" type="email" autocomplete="email" required placeholder="you@email.com">
-        </label>
-
-        <p class="plan" id="plan"></p>
-        <p id="form-error" class="error" role="alert"></p>
-        <button class="button">Activate watch for {{ price }}</button>
-        <p class="small quiet">
-          {% if settings.simulated_checkout %}Nothing is charged in the demo.
-          {% else %}One payment, taken by Stripe. No subscription.{% endif %}
-        </p>
+  <section class="wrap opener">
+    <div class="pitch">
+      <h1>The address comes last.</h1>
+      <p class="lead">Put up a flyer and take RSVPs. Your guests get the location two hours before doors, with a pass that lets one person in.</p>
+      {% if settings.demo_mode %}
+      <button class="button" data-send="/api/demo/start">Open the demo</button>
+      <p class="small">Your own practice event, with guests already on the list. Nothing is charged and no email is sent.</p>
+      {% else %}
+      <form class="inline" data-email-form novalidate>
+        <label class="hush" for="start-email">Your email</label>
+        <input id="start-email" name="email" type="email" autocomplete="email" required placeholder="you@email.com">
+        <button class="button">Make a flyer</button>
+        <p class="error" role="alert"></p><p class="note" role="status"></p>
       </form>
+      <p class="small">Free to set up. {{ price }} per event when you put it live.</p>
+      {% endif %}
+      <p class="error" role="alert" id="action-error"></p>
     </div>
-  </div>
 
-  <section class="descent">
-    <div class="wrap">
-      <h2>Then you can stop checking.</h2>
-      <svg viewBox="0 0 1200 250" aria-hidden="true">
-        <g fill="none" stroke-width="11">
-          <path d="M-900 60H120C420 60 560 190 1040 190" stroke="#D6246E"/>
-          <path d="M-900 71H120C420 71 560 201 1040 201" stroke="#FF6A2B"/>
-          <path d="M-900 82H120C420 82 560 212 1040 212" stroke="#FFB400"/>
-        </g>
-        <svg x="1010" y="150" width="190" height="73">{{ art.plane() }}</svg>
-      </svg>
-      <ol>
-        <li><h3>You pay {{ price }}, once</h3><p>That covers one trip until you get your alert or the departure date passes.</p></li>
-        <li><h3>We look {{ settings.poll_seconds | interval }}</h3><p>Flights that break a rule are thrown out before we even compare prices.</p></li>
-        <li><h3>You get one email</h3><p>It names the airline, flight number, times and price, so you know what you're booking.</p></li>
-      </ol>
+    <div class="flyer paper-pink tilt" data-reveal-demo>
+      {{ f.flyer_head("Low Ceiling", "East Austin", "Sat, Jan 9 at 10:00 PM CST", "h2") }}
+      <div class="address">
+        <p class="label">Address</p>
+        <p class="hidden-part">{{ f.redacted() }}</p>
+        <p class="shown-part">1400 Example Street, Unit B</p>
+      </div>
+      <button type="button" class="stamp" data-toggle="Hide it again" aria-pressed="false">Skip to 8:00 PM</button>
     </div>
   </section>
+
+  <section class="wrap door-demo">
+    <div class="screen" data-scan-demo data-state="ready" aria-live="assertive">
+      <p class="verdict">Ready to scan</p>
+      <p class="who">Point any phone at a pass</p>
+    </div>
+    <div>
+      <h2>Each pass works once.</h2>
+      <p class="lead">Scan with any phone's browser. If the same pass turns up again, the screen goes red and shows when it was first used.</p>
+      <button type="button" class="button" data-scan>Scan Maya's pass</button>
+      <p class="small">A pass can still be handed to a friend before it's used. That's why the name fills the screen, so your door can ask for it.</p>
+    </div>
+  </section>
+
+  <section class="wrap facts">
+    <h2>What you get for {{ price }}</h2>
+    <ul>
+      <li><b>One event, one payment.</b> No monthly plan and nothing taken from your door.</li>
+      <li><b>A guest limit.</b> When it's full, the next person joins a waitlist. You choose when to let them in.</li>
+      <li><b>Door checks that survive bad signal.</b> Open the door page while you're online and it keeps scanning if the connection drops.</li>
+      <li><b>Your cover, your way.</b> Add a payment note for confirmed guests. We never touch that money.</li>
+    </ul>
+  </section>
 </main>
-
-<footer class="apron">
-  <p class="wrap"><span>Fares can change or sell out before you book. Check the price and bag allowance with the airline before you pay. {{ settings.app_name }} doesn't sell flights.</span></p>
-</footer>
-
-<script id="presets" type="application/json">{{ presets | tojson }}</script>
-<script src="{{ asset('home.js') }}" data-prefill="{{ 'yes' if settings.demo_mode else 'no' }}"></script>
+<footer class="wrap foot"><p>{{ settings.app_name }} runs the guest list. The host is responsible for the event, the venue and its permits.</p></footer>
 {% endblock %}

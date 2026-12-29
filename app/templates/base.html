@@ -3,18 +3,23 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>{% block title %}{% endblock %}</title>
-  {% block meta %}{% endblock %}
-  <meta name="theme-color" content="#BFE0F2">
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect x='6' y='1' width='20' height='30' rx='9' fill='%231B1464'/%3E%3Crect x='9' y='4' width='14' height='24' rx='6.5' fill='%23BFE0F2'/%3E%3Ccircle cx='16' cy='13' r='4' fill='%23FFB400'/%3E%3Cpath d='M9 19h14v3a6 6 0 0 1-6 6h-2a6 6 0 0 1-6-6z' fill='%23D6246E'/%3E%3C/svg%3E">
-  <link rel="preload" href="/static/fonts/shrikhand.woff2" as="font" type="font/woff2" crossorigin>
+  <title>{% block title %}{{ settings.app_name }}{% endblock %}</title>
+  {% block meta %}<meta name="robots" content="noindex">{% endblock %}
+  <meta name="theme-color" content="#0B0B0F">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%23F4F03A' d='M3 2h26v28H3z'/%3E%3Cpath fill='%230B0B0F' d='M7 8h18v5H7zM7 16h11v5H7z'/%3E%3C/svg%3E">
+  <link rel="preload" href="/static/fonts/league-gothic.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="{{ asset('site.css') }}">
 </head>
-<body>
+<body class="{% block body_class %}{% endblock %}">
+  {% block header %}
   <header class="wrap masthead">
     <a href="/" class="wordmark">{{ settings.app_name }}</a>
-    {% block corner %}{% endblock %}
+    <nav>{% block nav %}{% endblock %}</nav>
   </header>
+  {% endblock %}
   {% block body %}{% endblock %}
+  <script src="{{ asset('app.js') }}"></script>
+  {% block scripts %}{% endblock %}
 </body>
 </html>

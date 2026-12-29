@@ -1,0 +1,27 @@
+{% extends "base.html" %}
+{% block title %}Sign in | {{ settings.app_name }}{% endblock %}
+{% block body %}
+<main class="wrap single">
+  <article class="flyer paper-yellow">
+  {% if token %}
+  <form method="post" action="/sign-in/{{ token }}">
+    <h1 class="title xl">Come in</h1>
+    <button class="button dark">Sign in</button>
+  </form>
+  {% elif settings.demo_mode %}
+    <h1 class="title xl">Demo</h1>
+    <p class="lead">There's nothing to sign in to here. Each visit gets its own practice event.</p>
+    <button class="button dark" data-send="/api/demo/start">Open the demo</button>
+    <p class="error" role="alert" id="action-error"></p>
+  {% else %}
+  <form data-email-form novalidate>
+    <h1 class="title xl">Hosts</h1>
+    <p class="lead">{{ "That link has been used or has expired. Ask for a new one." if expired else "We'll email you a link. No password needed." }}</p>
+    <label class="field">Your email<input name="email" type="email" autocomplete="email" required></label>
+    <p class="error" role="alert"></p><p class="note" role="status"></p>
+    <button class="button dark">Email me a link</button>
+  </form>
+  {% endif %}
+  </article>
+</main>
+{% endblock %}

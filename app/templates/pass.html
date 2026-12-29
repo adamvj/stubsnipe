@@ -1,0 +1,43 @@
+{% extends "base.html" %}
+{% import "_flyer.html" as f %}
+{% block title %}Your pass for {{ event.title }}{% endblock %}
+
+{% block body %}
+<main class="wrap single">
+  <article class="flyer paper-{{ paper }} pass">
+    {% if event.status == "cancelled" %}
+    <h1 class="title l">{{ event.title }} is cancelled</h1>
+    <p class="lead">It was set for {{ event.starts }}. This pass no longer works.</p>
+    {% else %}
+    {% if guest.is_in %}
+    <img class="qr" src="/api/pass/{{ guest.qr_token }}/qr.png" width="300" height="300" alt="QR code to show at the door">
+    {% endif %}
+    <h1 class="title {{ f.title_size(guest.name) }}">{{ guest.name }}</h1>
+    <p class="state">{{ {"confirmed": "Confirmed", "checked_in": "Checked in", "waitlisted": "On the waitlist", "cancelled": "Not coming"}[guest.status] }}</p>
+
+    {% if guest.status == "waitlisted" %}<p>It's full right now. If the host gives you a place, your pass will appear here and in your email.</p>
+    {% elif guest.status == "cancelled" %}<p>You gave up your place. You can RSVP again if there's room.</p>
+    {% elif guest.status == "confirmed" %}<p>This lets one person in, once. Keep it to yourself.</p>{% endif %}
+
+    {{ f.flyer_head(event.title, event.neighborhood, event.starts, "h2") }}
+    {% if guest.is_in %}
+    <div class="address">
+      <p class="label">Address</p>
+      {% if address %}
+      <p class="told">{{ address.where }}</p>
+      {% if address.how %}<p>{{ address.how }}</p>{% endif %}
+      {% else %}
+      <p>{{ f.redacted() }}</p>
+      <p data-countdown="{{ event.reveal_at }}" data-reload>Arrives {{ reveals }}</p>
+      {% endif %}
+    </div>
+    {% if payment_note %}<p><b>From the host:</b> {{ payment_note | urlize(rel="noopener noreferrer", target="_blank") }}</p>{% endif %}
+    {% endif %}
+    {% if guest.status in ("confirmed", "waitlisted") and event.status == "live" %}
+    <button class="link" data-send="/api/pass/{{ guest.qr_token }}/cancel" data-confirm="Give up your place?">I can't make it</button>
+    {% endif %}
+    <p class="error" role="alert" id="action-error"></p>
+    {% endif %}
+  </article>
+</main>
+{% endblock %}

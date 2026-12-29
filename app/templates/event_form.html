@@ -1,0 +1,61 @@
+{% extends "base.html" %}
+{% import "_flyer.html" as f %}
+{% block title %}{{ "Edit" if event else "New flyer" }} | {{ settings.app_name }}{% endblock %}
+{% block nav %}<a href="{{ '/events/' ~ event.id if event else '/' }}">Back</a>{% endblock %}
+
+{% block body %}
+<main class="wrap making">
+  <form data-event-form data-url="{{ '/api/events/' ~ event.id if event else '/api/events' }}" data-method="{{ 'PUT' if event else 'POST' }}" novalidate>
+    <h1>{{ "Change the details" if event else "Make a flyer" }}</h1>
+    {% if event and event.status == "live" %}<p>If you change what's on the flyer, everyone on the list gets a new email.</p>{% endif %}
+
+    <fieldset>
+      <legend>Everyone sees this</legend>
+      <label class="field">Name of the event<input name="title" required maxlength="120" value="{{ event.title if event }}" placeholder="Low Ceiling"></label>
+      <label class="field">Part of town<input name="neighborhood" required maxlength="120" value="{{ event.neighborhood if event }}" placeholder="East Austin"></label>
+      <div class="pair">
+        <label class="field">Doors open<input name="event_start_at" type="datetime-local" required value="{{ event.start_local if event }}"></label>
+        <label class="field">Time zone
+          <select name="timezone" data-detect="{{ 'no' if event else 'yes' }}">
+            {% for zone, name in timezones.items() %}<option value="{{ zone }}" {{ "selected" if event and event.timezone == zone }}>{{ name }}</option>{% endfor %}
+            {% if event and event.timezone not in timezones %}<option value="{{ event.timezone }}" selected>{{ event.timezone }}</option>{% endif %}
+          </select>
+        </label>
+      </div>
+      <label class="field">How many people<input name="capacity" type="number" inputmode="numeric" min="1" max="10000" step="1" required value="{{ event.capacity if event }}" placeholder="80"></label>
+      <div class="field papers" role="radiogroup" aria-label="Paper color">Paper
+        {% for paper in ["pink", "yellow", "orange", "blue"] %}
+        <label class="paper-{{ paper }}"><input type="radio" name="paper" value="{{ paper }}" {{ "checked" if (event.paper if event else "pink") == paper }}><span class="hush">{{ paper }}</span></label>
+        {% endfor %}
+      </div>
+    </fieldset>
+
+    <fieldset>
+      <legend>Hidden until the reveal</legend>
+      <label class="field">Street address<input name="secret_address" required maxlength="300" autocomplete="off" value="{{ event.secret_address if event }}" placeholder="1400 Example Street, Unit B"></label>
+      <label class="field">How to get in <span class="soft">(optional)</span><textarea name="entry_instructions" maxlength="500" rows="2" placeholder="Blue door behind the taco truck">{{ event.entry_instructions or "" if event }}</textarea></label>
+      <label class="field">Send it out
+        <select name="reveal_hours_before">
+          {% set chosen = event.reveal_hours_before if event else 2 %}
+          {% for hours, text in [(1, "1 hour before doors"), (2, "2 hours before doors"), (4, "4 hours before doors"), (12, "12 hours before doors"), (24, "The day before")] %}
+          <option value="{{ hours }}" {{ "selected" if chosen == hours }}>{{ text }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </fieldset>
+
+    <fieldset>
+      <legend>Only confirmed guests see this</legend>
+      <label class="field">Payment note <span class="soft">(optional)</span><textarea name="payment_note" maxlength="500" rows="2" placeholder="$10 cover, Venmo @lowceiling">{{ event.payment_note or "" if event }}</textarea></label>
+    </fieldset>
+
+    <p class="error" role="alert"></p>
+    <button class="button">{{ "Save changes" if event else "Save flyer" }}</button>
+  </form>
+
+  <aside class="flyer paper-{{ event.paper if event else 'pink' }}" data-preview aria-label="Preview">
+    {{ f.flyer_head(event.title if event else "Your event", event.neighborhood if event else "Part of town", event.starts if event else "Pick a date", "h2") }}
+    <div class="address"><p class="label">Address</p><p>{{ f.redacted() }}</p></div>
+  </aside>
+</main>
+{% endblock %}

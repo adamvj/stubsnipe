@@ -1,0 +1,15 @@
+{# Title size follows its length, so short names shout and long ones still fit. #}
+{% macro title_size(title) %}{{ "xl" if title | length <= 14 else "l" if title | length <= 30 else "m" if title | length <= 60 else "s" }}{% endmacro %}
+
+{# The bars are always the same three, so they give nothing away about the real address. #}
+{% macro redacted() %}
+<span class="bars" role="img" aria-label="Address hidden"><i></i><i></i><i></i></span>
+{% endmacro %}
+
+{% macro flyer_head(title, neighborhood, starts, tag="h1") %}
+<{{ tag }} class="title {{ title_size(title) }}" data-title>{{ title }}</{{ tag }}>
+<dl class="details">
+  <div><dt>Where</dt><dd data-neighborhood>{{ neighborhood }}</dd></div>
+  <div><dt>Doors</dt><dd data-starts>{{ starts }}</dd></div>
+</dl>
+{% endmacro %}
