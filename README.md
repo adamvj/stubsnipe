@@ -2,6 +2,8 @@
 
 Set your price for a concert or game, pay $5 once, and get one email when the cheapest ticket reaches it.
 
+**[Try the live demo](https://stubsnipe-579935012670.us-central1.run.app/)**: activate a watch, then select **Simulate Price Drop**. Nothing is charged and no email is sent.
+
 - **One alert per watch.** Triggering is a single conditional database update, so polls that overlap can't both send.
 - **Unknown prices stay unknown.** A missing price is stored as `NULL`, never `0`, and can't set off an alert.
 - **Failures stay contained.** One broken event lookup doesn't affect other watches, and a failed email is retried.
@@ -62,6 +64,13 @@ gcloud run deploy stubsnipe \
   --allow-unauthenticated \
   --max-instances 1 \
   --set-env-vars DEMO_MODE=true
+```
+
+Then set the public address it printed, so links in the alert point to the right place:
+
+```bash
+gcloud run services update stubsnipe --region us-central1 \
+  --update-env-vars APP_BASE_URL=https://<your-service-url>
 ```
 
 This scales to zero when nobody is visiting. Two things follow, and both are fine for a demo:
