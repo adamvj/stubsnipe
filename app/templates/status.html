@@ -1,0 +1,204 @@
+{%- set price_hit = watch.status == "triggered" -%}
+{%- set confirming = watch.status == "pending_payment" and request.query_params.get("activated") -%}
+<!doctype html>
+<html lang="en">
+<head>
+  <title>{{ watch.event_name }} | StubSnipe</title>
+  <meta name="robots" content="noindex">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2310B981' d='M2 7h28v6a3 3 0 0 0 0 6v6H2v-6a3 3 0 0 0 0-6z'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.5/dist/index.global.js" integrity="sha384-t+qLIxS5zM/KF99/doWY+dxTsavdvgayaZt8A9ntLsUjEkiXzYl5M3Ij8zVFPL9j" crossorigin="anonymous"></script>
+  <style type="text/tailwindcss">
+    @theme {
+      --color-ink: #0B0B0F;
+      --color-panel: #15151C;
+      --color-line: #2A2A35;
+      --color-mute: #A1A1AE;
+      --color-mint: #10B981;
+      --font-sans: Archivo, "Helvetica Neue", Arial, sans-serif;
+    }
+    @layer base {
+      body { @apply bg-ink text-white font-sans antialiased; }
+      :focus-visible { @apply outline-2 outline-offset-2 outline-mint; }
+    }
+    @utility wide { font-stretch: 125%; }
+  </style>
+  <style>
+    body { background: #0B0B0F; color: #fff }
+    /* The ticket: two half-circle notches cut where the stub tears off. */
+    .ticket { --stub: 17rem; --r: 11px;
+      mask: radial-gradient(circle var(--r) at calc(100% - var(--stub)) 0, #0000 98%, #000) top / 100% 51% no-repeat,
+            radial-gradient(circle var(--r) at calc(100% - var(--stub)) 100%, #0000 98%, #000) bottom / 100% 51% no-repeat }
+    @media (max-width: 767px) { .ticket { --stub-h: 15.5rem;
+      mask: radial-gradient(circle var(--r) at 0 calc(100% - var(--stub-h)), #0000 98%, #000) left / 51% 100% no-repeat,
+            radial-gradient(circle var(--r) at 100% calc(100% - var(--stub-h)), #0000 98%, #000) right / 51% 100% no-repeat } }
+  </style>
+</head>
+<body>
+  <div class="mx-auto max-w-5xl px-5 pb-16 sm:px-8">
+    <header class="flex items-center justify-between gap-4 py-6">
+      <a href="/" class="wide text-lg font-extrabold">StubSnipe</a>
+      <a href="/" class="text-sm text-mute hover:text-white">New watch</a>
+    </header>
+
+    <main id="live" data-status="{{ watch.status }}" class="pt-6">
+      <p class="flex items-center gap-2 text-sm font-semibold {{ 'text-mint' if watch.status in ('active', 'triggered') else 'text-amber-300' }}">
+        <span aria-hidden="true" class="size-2 rounded-full bg-current"></span>
+        {% if price_hit %}Triggered
+        {% elif watch.status == "active" %}Active
+        {% elif watch.status == "cancelled" %}Cancelled
+        {% elif confirming %}Confirming your payment
+        {% else %}Waiting for payment{% endif %}
+      </p>
+      <h1 class="wide mt-2 text-3xl leading-tight font-extrabold tracking-tight text-balance sm:text-5xl">{{ watch.event_name }}</h1>
+      {% if watch.venue %}<p class="mt-2 text-lg text-mute">{{ watch.venue }}</p>{% endif %}
+
+      <section class="ticket mt-8 grid rounded-xl bg-panel md:grid-cols-[1fr_17rem]" aria-label="Price against your target">
+        <div class="flex min-h-72 flex-col p-6">
+          <h2 class="text-sm text-mute">Lowest price at each check</h2>
+          {% if chart %}
+          <div class="relative mt-4 flex-1">
+            <svg viewBox="0 0 100 100" preserveAspectRatio="none" class="absolute inset-0 size-full overflow-visible" role="img"
+                 aria-label="Latest price {{ watch.last_seen_price | money }}, target {{ watch.target_price | money }}">
+              <line x1="0" x2="100" y1="{{ chart.target_y }}" y2="{{ chart.target_y }}" stroke="#A1A1AE" stroke-width="1" stroke-dasharray="5 5" vector-effect="non-scaling-stroke"/>
+              <path d="{{ chart.path }}" fill="none" stroke="#10B981" stroke-width="2" stroke-linejoin="round" vector-effect="non-scaling-stroke"/>
+            </svg>
+            <span aria-hidden="true" class="absolute size-2.5 -translate-1/2 rounded-full bg-mint" style="left: {{ chart.end_x }}%; top: {{ chart.end_y }}%"></span>
+            <span aria-hidden="true" class="absolute left-0 {{ 'mt-1.5' if chart.target_y < 50 else '-mt-6' }} bg-panel pr-2 text-sm text-mute tabular-nums" style="top: {{ chart.target_y }}%">Target {{ watch.target_price | money }}</span>
+          </div>
+          {% else %}
+          <p class="my-auto max-w-[36ch] text-mute">
+            {% if watch.status == "pending_payment" %}Price checks start once the watch is activated.
+            {% elif snapshots %}The ticket site isn't reporting a price for this event. We'll keep checking.
+            {% else %}The first price check is on its way.{% endif %}
+          </p>
+          {% endif %}
+        </div>
+
+        <div class="flex h-62 flex-col justify-center border-dashed p-6 max-md:border-t-2 md:h-auto md:border-l-2 {{ 'border-ink/40 bg-mint text-ink' if price_hit else 'border-line' }}">
+          <p class="text-sm {{ '' if price_hit else 'text-mute' }}">{{ "Dropped to" if price_hit else "Lowest now" }}</p>
+          {% set price = watch.last_seen_price | money %}
+          <p class="wide {{ 'text-5xl' if price | length <= 6 else 'text-3xl' }} font-extrabold tracking-tight tabular-nums">{{ price }}</p>
+          <p class="mt-4 text-sm {{ '' if price_hit else 'text-mute' }}">Your target</p>
+          <p class="text-2xl font-bold tabular-nums">{{ watch.target_price | money }}</p>
+          {% if watch.last_seen_price is not none and not price_hit and watch.last_seen_price > watch.target_price %}
+          <p class="mt-1 text-sm text-mute">{{ (watch.last_seen_price - watch.target_price) | round(2) | money }} to go</p>
+          {% endif %}
+        </div>
+      </section>
+
+      <div class="mt-6 flex flex-wrap items-center gap-x-5 gap-y-3">
+        {% if watch.status == "pending_payment" and not confirming %}
+        <button data-post="/api/watches/{{ watch.id }}/checkout" class="cursor-pointer rounded-md bg-mint px-5 py-3 font-bold text-ink hover:bg-emerald-400 disabled:opacity-60">
+          Activate Watch ({{ (settings.watch_price_cents / 100) | money }})
+        </button>
+        <p class="text-mute">{{ "Checkout was cancelled and you weren't charged." if request.query_params.get("cancelled") else "This watch isn't running yet." }}</p>
+        {% elif confirming %}
+        <p class="text-mute">This page updates by itself, usually within a few seconds.</p>
+        {% elif can_simulate %}
+        <button data-post="/api/demo/drop-price/{{ watch.id }}" class="cursor-pointer rounded-md bg-mint px-5 py-3 font-bold text-ink hover:bg-emerald-400 disabled:opacity-60">
+          Simulate Price Drop
+        </button>
+        <p class="text-mute">Runs a real check against a price below your target.</p>
+        {% elif price_hit and watch.event_provider != "mock" %}
+        <a href="{{ watch.event_url }}" rel="noopener noreferrer" class="rounded-md bg-mint px-5 py-3 font-bold text-ink hover:bg-emerald-400">See tickets</a>
+        {% endif %}
+        {% if watch.status == "active" and not can_simulate %}
+        <p class="text-mute">We'll email {{ watch.masked_email }} once, when the price reaches your target.</p>
+        {% endif %}
+        {% if price_hit %}
+        <p class="text-mute">
+          {% if not watch.notified_at %}The email to {{ watch.masked_email }} hasn't gone out yet. We'll keep retrying for 23 hours.
+          {% elif settings.demo_mode %}Demo mode writes the alert to the server log instead of emailing it.
+          {% else %}Alert sent to {{ watch.masked_email }}.{% endif %}
+        </p>
+        {% endif %}
+      </div>
+      <p id="action-error" role="alert" class="mt-3 text-sm text-red-400 empty:hidden"></p>
+
+      {% if price_hit and settings.demo_mode %}
+      <section class="mt-10">
+        <h2 class="font-bold">The alert email</h2>
+        <p class="mt-1 text-sm text-mute">Subject: {{ alert_subject }}</p>
+        <iframe title="Alert email preview" sandbox srcdoc="{{ alert_html | string | forceescape }}" class="mt-4 h-104 w-full rounded-xl border border-line"></iframe>
+      </section>
+      {% endif %}
+
+      {% if snapshots %}
+      <section class="mt-10">
+        <h2 class="font-bold">Price checks</h2>
+        <table class="mt-3 w-full text-left tabular-nums">
+          <thead class="text-sm text-mute">
+            <tr class="border-b border-line"><th class="py-2 font-normal">Time</th><th class="py-2 font-normal">Result</th><th class="py-2 text-right font-normal">Lowest price</th></tr>
+          </thead>
+          <tbody>
+            {% for snapshot in snapshots %}
+            <tr class="border-b border-line">
+              <td class="py-2.5"><time datetime="{{ snapshot.observed_at }}">{{ snapshot.observed_at | utc_label }}</time></td>
+              <td class="py-2.5 text-mute">
+                {%- if snapshot.status == "missing_price" %}No price listed
+                {%- elif snapshot.status == "error" %}Ticket site didn't respond
+                {%- elif snapshot.observed_price <= watch.target_price %}<span class="text-mint">At or below target</span>
+                {%- else %}Above target{% endif -%}
+              </td>
+              <td class="py-2.5 text-right font-semibold">{{ snapshot.observed_price | money }}</td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </section>
+      {% endif %}
+    </main>
+  </div>
+
+  <script>
+    const REFRESH_MS = 5000;
+
+    const localiseTimes = () => {
+      for (const time of document.querySelectorAll("time")) {
+        time.textContent = new Date(time.dateTime).toLocaleString([], {
+          month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit",
+        });
+      }
+    };
+
+    // The server renders the page, so refreshing means swapping in its newer copy.
+    const refresh = async () => {
+      const response = await fetch(location.href);
+      if (!response.ok) return;
+      const page = new DOMParser().parseFromString(await response.text(), "text/html");
+      document.getElementById("live").replaceWith(page.getElementById("live"));
+      localiseTimes();
+    };
+
+    document.addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-post]");
+      if (!button) return;
+      button.disabled = true;
+      try {
+        const response = await fetch(button.dataset.post, { method: "POST" });
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.detail);
+        if (body.checkout_url) location.assign(body.checkout_url);
+        else await refresh();
+      } catch (problem) {
+        document.getElementById("action-error").textContent = problem.message;
+        button.disabled = false;
+      }
+    });
+
+    setInterval(() => {
+      const live = document.getElementById("live");
+      const waiting = live.dataset.status === "active" || live.dataset.status === "pending_payment";
+      const busy = live.querySelector("[data-post]:disabled") || live.contains(document.activeElement);
+      if (waiting && !busy && !document.hidden) refresh().catch(() => {});
+    }, REFRESH_MS);
+    localiseTimes();
+  </script>
+</body>
+</html>

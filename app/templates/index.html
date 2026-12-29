@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <title>StubSnipe: ticket price-drop alerts</title>
+  <meta name="description" content="Set your price for a concert or game. Get one email when the cheapest ticket reaches it.">
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath fill='%2310B981' d='M2 7h28v6a3 3 0 0 0 0 6v6H2v-6a3 3 0 0 0 0-6z'/%3E%3C/svg%3E">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Archivo:wdth,wght@100..125,400..800&display=swap">
+  <script src="https://cdn.jsdelivr.net/npm/@tailwindcss/browser@4.3.5/dist/index.global.js" integrity="sha384-t+qLIxS5zM/KF99/doWY+dxTsavdvgayaZt8A9ntLsUjEkiXzYl5M3Ij8zVFPL9j" crossorigin="anonymous"></script>
+  <style type="text/tailwindcss">
+    @theme {
+      --color-ink: #0B0B0F;
+      --color-panel: #15151C;
+      --color-line: #2A2A35;
+      --color-mute: #A1A1AE;
+      --color-mint: #10B981;
+      --font-sans: Archivo, "Helvetica Neue", Arial, sans-serif;
+    }
+    @layer base {
+      body { @apply bg-ink text-white font-sans antialiased; }
+      :focus-visible { @apply outline-2 outline-offset-2 outline-mint; }
+    }
+    @utility wide { font-stretch: 125%; }
+    @utility field { @apply w-full rounded-md border border-line bg-ink px-3.5 py-3 text-base placeholder:text-mute/70; }
+  </style>
+  <style>body { background: #0B0B0F; color: #fff }</style>
+</head>
+<body>
+  <div class="mx-auto max-w-6xl px-5 pb-16 sm:px-8">
+    <header class="flex items-center justify-between gap-4 py-6">
+      <a href="/" class="wide text-lg font-extrabold">StubSnipe</a>
+      {% if settings.demo_mode %}
+      <p class="text-right text-sm text-mute">Demo with simulated prices</p>
+      {% endif %}
+    </header>
+
+    {% if notice %}
+    <p role="status" class="mb-4 rounded-md border border-line bg-panel px-4 py-3">{{ notice }}</p>
+    {% endif %}
+
+    <main class="grid gap-x-14 gap-y-10 pt-6 lg:grid-cols-[1fr_25rem] lg:pt-12">
+      <div>
+        <h1 class="wide max-w-[14ch] text-5xl leading-[1.02] font-extrabold tracking-tight text-balance sm:text-6xl">
+          Name your price for the show.
+        </h1>
+        <p class="mt-5 max-w-[46ch] text-lg text-mute">
+          We check the cheapest ticket around the clock and email you once, the moment it
+          reaches your number.
+        </p>
+      </div>
+
+      <form id="watch-form" novalidate class="self-start rounded-xl bg-panel p-6 lg:row-span-2">
+        <h2 class="text-xl font-bold">Set up a watch</h2>
+
+        <label for="event_url" class="mt-5 mb-1.5 block text-sm font-medium">Event link</label>
+        <input id="event_url" name="event_url" type="url" required class="field" placeholder="https://seatgeek.com/…"
+               aria-describedby="event_hint" value="{{ events[0].url if events }}">
+        <p id="event_hint" class="mt-1.5 text-sm text-mute">{{ supported_links }}</p>
+
+        <label for="target_price" class="mt-5 mb-1.5 block text-sm font-medium">Alert me at or below</label>
+        <div class="relative">
+          <span class="pointer-events-none absolute inset-y-0 left-3.5 flex items-center text-mute" aria-hidden="true">$</span>
+          <input id="target_price" name="target_price" type="number" inputmode="decimal" min="0.01" max="100000" step="0.01"
+                 required class="field pl-7 tabular-nums" value="{{ events[0].suggested_target if events }}">
+        </div>
+
+        <label for="contact_email" class="mt-5 mb-1.5 block text-sm font-medium">Email</label>
+        <input id="contact_email" name="contact_email" type="email" autocomplete="email" required class="field" placeholder="you@email.com">
+
+        <p id="form-error" role="alert" class="mt-4 text-sm text-red-400 empty:hidden"></p>
+
+        <button class="mt-5 w-full cursor-pointer rounded-md bg-mint px-5 py-3.5 font-bold text-ink hover:bg-emerald-400 disabled:cursor-wait disabled:opacity-60">
+          Activate Watch ({{ (settings.watch_price_cents / 100) | money }})
+        </button>
+        <p class="mt-3 text-sm text-mute">
+          {% if settings.simulated_checkout %}Nothing is charged in the demo.
+          {% else %}One payment per watch, taken by Stripe. No subscription.{% endif %}
+        </p>
+      </form>
+
+      {% if events %}
+      <section aria-labelledby="board-title">
+        <h2 id="board-title" class="font-bold">Demo events</h2>
+        <p class="mt-1 text-sm text-mute">Pick one to fill in the form. Lines show the last 24 hours.</p>
+        <ul class="mt-4 border-t border-line">
+          {% for event in events %}
+          <li class="border-b border-line">
+            <button type="button" data-url="{{ event.url }}" data-target="{{ event.suggested_target }}"
+                    aria-pressed="{{ 'true' if loop.first else 'false' }}"
+                    class="group flex w-full cursor-pointer items-center gap-4 py-4 text-left">
+              <span aria-hidden="true" class="size-4 shrink-0 rounded-full border-2 border-mute group-aria-pressed:border-[5px] group-aria-pressed:border-mint"></span>
+              <span class="min-w-0 flex-1">
+                <span class="block font-semibold group-hover:text-mint">{{ event.name }}</span>
+                <span class="block text-sm text-mute">{{ event.venue }}</span>
+              </span>
+              <svg viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true" class="hidden h-9 w-32 shrink-0 text-mint sm:block">
+                <path d="{{ event.chart.path }}" fill="none" stroke="currentColor" stroke-width="1.5" vector-effect="non-scaling-stroke"/>
+              </svg>
+              <span class="w-16 shrink-0 text-right text-xl font-bold tabular-nums">{{ event.price | money }}</span>
+            </button>
+          </li>
+          {% endfor %}
+        </ul>
+      </section>
+      {% endif %}
+    </main>
+
+    <footer class="mt-16 max-w-[70ch] text-sm text-mute">
+      Alerts use the lowest price the ticket site reports. Fees can be added at checkout, and a cheap
+      ticket can sell before you get there. StubSnipe doesn't sell tickets.
+    </footer>
+  </div>
+
+  <script>
+    const form = document.getElementById("watch-form");
+    const error = document.getElementById("form-error");
+    const picks = [...document.querySelectorAll("[data-url]")];
+    const problems = {
+      event_url: "Enter the full event link, starting with https://",
+      target_price: "Enter a price between $0.01 and $100,000.",
+      contact_email: "Enter a valid email address.",
+    };
+
+    const markPicked = () => {
+      for (const pick of picks) pick.setAttribute("aria-pressed", pick.dataset.url === form.event_url.value);
+    };
+    form.event_url.addEventListener("input", markPicked);
+    for (const pick of picks) {
+      pick.addEventListener("click", () => {
+        form.event_url.value = pick.dataset.url;
+        form.target_price.value = pick.dataset.target;
+        markPicked();
+      });
+    }
+
+    const showProblem = (field, message) => {
+      error.textContent = message;
+      form[field]?.focus();
+    };
+
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      error.textContent = "";
+      const invalid = Object.keys(problems).find((name) => !form[name].checkValidity());
+      if (invalid) return showProblem(invalid, problems[invalid]);
+
+      const button = form.querySelector("button");
+      button.disabled = true;
+      try {
+        const response = await fetch("/api/watches", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.fromEntries(new FormData(form))),
+        });
+        const body = await response.json();
+        if (response.ok) return location.assign(body.checkout_url);
+        // Validation errors arrive as a list, everything else as a sentence.
+        const field = Array.isArray(body.detail) ? body.detail[0].loc.at(-1) : null;
+        showProblem(field, field ? problems[field] : body.detail);
+      } catch {
+        error.textContent = "Couldn't reach StubSnipe. Check your connection and try again.";
+      }
+      button.disabled = false;
+    });
+    // Browsers restore a disabled button when you come back from checkout.
+    addEventListener("pageshow", () => { form.querySelector("button").disabled = false; markPicked(); });
+  </script>
+</body>
+</html>
